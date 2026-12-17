@@ -15,6 +15,10 @@
 #import <string.h>
 #import <sys/stat.h>
 #import <sys/wait.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <sys/sysctl.h>
 #import <unistd.h>
 
@@ -312,7 +316,6 @@ static NSString *MCPConfiguredSudoPassword(void) {
 }
 
 static NSString *MCPBootstrapArgumentPath(NSString *path);
-
 static NSString *MCPDpkgBootstrapPathForDeb(NSString *path) {
     if (!path.isAbsolutePath || ![path.pathExtension.lowercaseString isEqualToString:@"deb"]) {
         return path ?: @"";
@@ -759,7 +762,8 @@ static BOOL MCPWaitForFrontmostApp(NSString *expectedBundleId,
 
     lastInfo = MCPFrontmostApplicationInfo();
     if (outFrontmostInfo) *outFrontmostInfo = lastInfo;
-    return NO;
+    id finalID = lastInfo[@"bundleId"];
+    return [finalID isKindOfClass:NSString.class] && [finalID isEqualToString:expectedBundleId];
 }
 
 static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId, NSTimeInterval timeout) {
@@ -767,7 +771,11 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
     BOOL settingsURL = MCPURLUsesSettingsScheme(url);
 
     while ([deadline timeIntervalSinceNow] > 0) {
-        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        if ([NSThread isMainThread]) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        } else {
+            [NSThread sleepForTimeInterval:0.05];
+        }
 
         NSString *bundleId = MCPFrontmostBundleIdentifier();
         if (bundleId.length == 0) continue;
@@ -997,18 +1005,36 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
             return;
         }
 
-        id service = [FBSClass performSelector:@selector(sharedService)];
+        if (![FBSClass respondsToSelector:@selector(sharedService)]) {
+            errMsg = @"FBSSystemService sharedService unavailable";
+            return;
+        }
+        id service = MCPAppMsgSendObject(FBSClass, @selector(sharedService));
 
         SEL termSel = @selector(terminateApplication:forReason:andReport:withDescription:);
         if ([service respondsToSelector:termSel]) {
             NSMethodSignature *sig = [service methodSignatureForSelector:termSel];
+            if (sig.numberOfArguments != 6 ||
+                [sig getArgumentTypeAtIndex:2][0] != '@' ||
+                [sig getArgumentTypeAtIndex:5][0] != '@' ||
+                ![sig getArgumentTypeAtIndex:4][0] || !strchr("BcC", [sig getArgumentTypeAtIndex:4][0])) {
+                errMsg = @"Unsupported termination signature";
+                return;
+            }
+            char reasonType = [sig getArgumentTypeAtIndex:3][0];
+            if (!reasonType || !strchr("iIqQlL", reasonType)) {
+                errMsg = @"Unsupported termination reason type";
+                return;
+            }
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             inv.target = service;
             inv.selector = termSel;
             NSString *bid = bundleId;
             [inv setArgument:&bid atIndex:2];
             int reason = 1;
-            [inv setArgument:&reason atIndex:3];
+            long long wideReason = 1;
+            if (reasonType == 'i' || reasonType == 'I') [inv setArgument:&reason atIndex:3];
+            else [inv setArgument:&wideReason atIndex:3];
             BOOL report = NO;
             [inv setArgument:&report atIndex:4];
             NSString *desc = @"Terminated via ios-mcp";
@@ -1097,7 +1123,8 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
             for (id app in all) {
                 BOOL isRunning = NO;
                 NSMethodSignature *sig = [app methodSignatureForSelector:@selector(isRunning)];
-                if (sig) {
+                if (sig.numberOfArguments == 2 && sig.methodReturnLength == sizeof(isRunning) &&
+                    strchr("BcC", sig.methodReturnType[0])) {
                     NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
                     inv.target = app;
                     inv.selector = @selector(isRunning);
@@ -1201,10 +1228,10 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
             attemptedOpen = YES;
 
             __block BOOL completionCalled = NO;
+            __block BOOL completionOK = NO;
             [app openURL:url options:@{} completionHandler:^(BOOL success) {
+                completionOK = success;
                 completionCalled = YES;
-                ok = success;
-                if (!success) errMsg = @"openURL returned NO";
             }];
 
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1.5];
@@ -1212,10 +1239,11 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
             }
 
-            if (!completionCalled && !ok && !errMsg) {
-                errMsg = @"openURL completion timed out";
+            if (completionCalled && completionOK) {
+                ok = YES;
+                return;
             }
-            if (ok) return;
+            errMsg = completionCalled ? @"openURL returned NO" : @"openURL completion timed out";
         }
 
         // Method 2: legacy UIApplication openURL:
@@ -1304,7 +1332,6 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
     if (error) *error = errMsg;
     return ok;
 }
-
 #pragma mark - Fakesign
 
 - (NSString *)appBundlePathForBundleId:(NSString *)bundleId mainExecutablePath:(NSString **)mainExecutablePath {
@@ -2263,44 +2290,47 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
     }
 
     NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                        [NSString stringWithFormat:@"mcp_plist_%u", arc4random()]];
-    [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir withIntermediateDirectories:YES attributes:nil error:nil];
+                        [@"mcp_plist_" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtPath:tmpDir withIntermediateDirectories:NO attributes:nil error:NULL]) return nil;
+    @try {
 
-    NSString *output = nil;
-    NSString *spawnError = nil;
-    int exitCode = -1;
-    BOOL finished = MCPRunProcess(unzipPath,
-                                  @[@"-o", @"-q", ipaPath, @"Payload/*/Info.plist", @"-d", tmpDir],
-                                  MCPJailbreakEnvironment(),
-                                  30,
-                                  128 * 1024,
-                                  &output,
-                                  &exitCode,
-                                  &spawnError);
-    if (!finished || exitCode != 0) {
-        APP_LOG(@"unzip failed for %@ (spawnError=%@ exit=%d outputBytes=%lu)",
-                MCPAppLogSafePath(ipaPath),
-                MCPAppLogRedactedText(spawnError ?: @"none"),
-                exitCode,
-                (unsigned long)MCPAppLogUTF8Length(output));
-        [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
-        return nil;
-    }
-
-    NSString *bundleId = nil;
-    NSString *payloadDir = [tmpDir stringByAppendingPathComponent:@"Payload"];
-    NSArray *contents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:payloadDir error:nil];
-    for (NSString *item in contents) {
-        if ([item.pathExtension.lowercaseString isEqualToString:@"app"]) {
-            NSString *plistPath = [[payloadDir stringByAppendingPathComponent:item] stringByAppendingPathComponent:@"Info.plist"];
-            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
-            bundleId = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : nil;
-            if (bundleId.length > 0) break;
+        NSString *output = nil;
+        NSString *spawnError = nil;
+        int exitCode = -1;
+        BOOL finished = MCPRunProcess(unzipPath,
+                                      @[@"-o", @"-q", ipaPath, @"Payload/*/Info.plist", @"-d", tmpDir],
+                                      MCPJailbreakEnvironment(),
+                                      30,
+                                      128 * 1024,
+                                      &output,
+                                      &exitCode,
+                                      &spawnError);
+        if (!finished || exitCode != 0) {
+            APP_LOG(@"unzip failed for %@ (spawnError=%@ exit=%d outputBytes=%lu)",
+                    MCPAppLogSafePath(ipaPath),
+                    MCPAppLogRedactedText(spawnError ?: @"none"),
+                    exitCode,
+                    (unsigned long)MCPAppLogUTF8Length(output));
+            return nil;
         }
-    }
 
-    [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
-    return bundleId;
+        NSString *bundleId = nil;
+        NSString *payloadDir = [tmpDir stringByAppendingPathComponent:@"Payload"];
+        NSArray *contents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:payloadDir error:nil];
+        for (NSString *item in contents) {
+            if ([item.pathExtension.lowercaseString isEqualToString:@"app"]) {
+                NSString *plistPath = [[payloadDir stringByAppendingPathComponent:item] stringByAppendingPathComponent:@"Info.plist"];
+                NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+                bundleId = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : nil;
+                if (bundleId.length > 0) break;
+            }
+        }
+
+        return bundleId;
+    } @finally {
+        [fm removeItemAtPath:tmpDir error:NULL];
+    }
 }
 
 #pragma mark - Uninstall App
@@ -2465,59 +2495,77 @@ static BOOL MCPWaitForURLOpenVerification(NSURL *url, NSString *previousBundleId
             }
         }
 
-        // Version info from Info.plist.
-        NSString *executablePath = nil;
-        if (bundlePath.length) {
-            NSString *infoPlistPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
-            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath];
-            if ([plist isKindOfClass:[NSDictionary class]]) {
-                if ([plist[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]) {
-                    info[@"short_version"] = plist[@"CFBundleShortVersionString"];
-                }
-                if ([plist[@"CFBundleVersion"] isKindOfClass:[NSString class]]) {
-                    info[@"version"] = plist[@"CFBundleVersion"];
-                }
-                if ([plist[@"DTPlatformVersion"] isKindOfClass:[NSString class]]) {
-                    info[@"sdk_version"] = plist[@"DTPlatformVersion"];
-                }
-                if ([plist[@"MinimumOSVersion"] isKindOfClass:[NSString class]]) {
-                    info[@"minimum_os_version"] = plist[@"MinimumOSVersion"];
-                }
-                NSString *executable = [plist[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? plist[@"CFBundleExecutable"] : nil;
-                if (executable.length) {
-                    executablePath = [bundlePath stringByAppendingPathComponent:executable];
-                    info[@"executable_path"] = executablePath;
-                }
-            }
-        }
-
-        // Entitlements from the main executable (reuses the fakesign code path's dumper).
-        if (executablePath.length) {
-            NSDictionary *entitlements = MCPDumpEntitlementsFromBinaryAtPath(executablePath);
-            if (entitlements.count) info[@"entitlements"] = entitlements;
-        }
-
         result = [info copy];
     };
-
-    if ([NSThread isMainThread]) {
-        block();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), block);
-    }
-
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
     if (!result) {
         if (error) *error = failure ?: @"Failed to read app info";
         return nil;
     }
+    NSMutableDictionary *info = [result mutableCopy];
+    NSString *bundlePath = info[@"bundle_path"];
+    // Version info from Info.plist.
+    NSString *executablePath = nil;
+    if (bundlePath.length) {
+        NSString *infoPlistPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:infoPlistPath];
+        if ([plist isKindOfClass:[NSDictionary class]]) {
+            if ([plist[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]) {
+                info[@"short_version"] = plist[@"CFBundleShortVersionString"];
+            }
+            if ([plist[@"CFBundleVersion"] isKindOfClass:[NSString class]]) {
+                info[@"version"] = plist[@"CFBundleVersion"];
+            }
+            if ([plist[@"DTPlatformVersion"] isKindOfClass:[NSString class]]) {
+                info[@"sdk_version"] = plist[@"DTPlatformVersion"];
+            }
+            if ([plist[@"MinimumOSVersion"] isKindOfClass:[NSString class]]) {
+                info[@"minimum_os_version"] = plist[@"MinimumOSVersion"];
+            }
+            NSString *executable = [plist[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? plist[@"CFBundleExecutable"] : nil;
+            if (executable.length) {
+                executablePath = [bundlePath stringByAppendingPathComponent:executable];
+                info[@"executable_path"] = executablePath;
+            }
+        }
+    }
+
+    // Entitlements from the main executable (reuses the fakesign code path's dumper).
+    if (executablePath.length) {
+        NSDictionary *entitlements = MCPDumpEntitlementsFromBinaryAtPath(executablePath);
+        if (entitlements.count) info[@"entitlements"] = entitlements;
+    }
+
     pid_t runningPid = [self pidForBundleId:bundleId];
     if (runningPid > 0) {
-        NSMutableDictionary *enriched = [result mutableCopy];
-        enriched[@"pid"] = @(runningPid);
-        enriched[@"running"] = @YES;
-        return [enriched copy];
+        info[@"pid"] = @(runningPid);
+        info[@"running"] = @YES;
     }
-    return result;
+    return [info copy];
+}
+
+static struct kinfo_proc *MCPCopyProcessTable(size_t *count) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    const size_t slack = 16 * sizeof(struct kinfo_proc);
+    *count = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        size_t size = 0;
+        if (sysctl(mib, 3, NULL, &size, NULL, 0) || !size || size > SIZE_MAX - slack) return NULL;
+        size_t capacity = size + slack;
+        struct kinfo_proc *table = malloc(capacity);
+        if (!table) return NULL;
+        size = capacity;
+        int rc = sysctl(mib, 3, table, &size, NULL, 0);
+        if (!rc && size <= capacity) {
+            *count = size / sizeof(*table);
+            return table;
+        }
+        int saved = rc ? errno : ENOMEM;
+        free(table);
+        if (saved != ENOMEM) break;
+    }
+    return NULL;
 }
 
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
@@ -2562,8 +2610,11 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
     NSString *execPath = nil;
     NSString *bundlePath = [self appBundlePathForBundleId:bundleId mainExecutablePath:&execPath];
     if (!execPath.length && bundlePath.length) {
-        NSDictionary *info = [self appInfoForBundleId:bundleId error:nil];
-        execPath = info[@"executable_path"];
+        NSString *plistPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
+        id name = [NSDictionary dictionaryWithContentsOfFile:plistPath][@"CFBundleExecutable"];
+        if ([name isKindOfClass:NSString.class] && [name length] > 0) {
+            execPath = [bundlePath stringByAppendingPathComponent:name];
+        }
     }
     if (execPath.length) {
         char realExec[PATH_MAX];
@@ -2572,36 +2623,30 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
             : [execPath stringByStandardizingPath];
         NSString *execName = execPath.lastPathComponent;
 
-        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-        size_t size = 0;
-        if (sysctl(mib, 3, NULL, &size, NULL, 0) == 0 && size > 0) {
-            size += sizeof(struct kinfo_proc) * 16;
-            struct kinfo_proc *procs = malloc(size);
-            if (procs) {
-                if (sysctl(mib, 3, procs, &size, NULL, 0) == 0) {
-                    size_t count = size / sizeof(struct kinfo_proc);
-                    for (size_t i = 0; i < count; i++) {
-                        pid_t p = procs[i].kp_proc.p_pid;
-                        if (p <= 1) continue;
-                        char pbuf[4096];
-                        int plen = proc_pidpath(p, pbuf, sizeof(pbuf));
-                        if (plen > 0) {
-                            char realProc[PATH_MAX];
-                            NSString *procStr = realpath(pbuf, realProc)
-                                ? [NSString stringWithUTF8String:realProc]
-                                : [[NSString stringWithUTF8String:pbuf] stringByStandardizingPath];
-                            if ([procStr isEqualToString:canonExec] || [procStr hasSuffix:[@"/" stringByAppendingString:execName]]) {
-                                if (bundlePath.length == 0 || [procStr containsString:bundlePath.lastPathComponent]) {
-                                    free(procs);
-                                    return p;
-                                }
-                            }
-                        }
+        NSString *suffix = [@"/" stringByAppendingString:execName];
+        size_t count = 0;
+        struct kinfo_proc *procs = MCPCopyProcessTable(&count);
+        pid_t match = 0;
+        for (size_t i = 0; i < count; i++) {
+            pid_t p = procs[i].kp_proc.p_pid;
+            if (p <= 1) continue;
+            char pbuf[4096];
+            int plen = proc_pidpath(p, pbuf, sizeof(pbuf));
+            if (plen > 0) {
+                char realProc[PATH_MAX];
+                NSString *procStr = realpath(pbuf, realProc)
+                    ? [NSString stringWithUTF8String:realProc]
+                    : [[NSString stringWithUTF8String:pbuf] stringByStandardizingPath];
+                if ([procStr isEqualToString:canonExec] || [procStr hasSuffix:suffix]) {
+                    if (bundlePath.length == 0 || [procStr containsString:bundlePath.lastPathComponent]) {
+                        match = p;
+                        break;
                     }
                 }
-                free(procs);
             }
         }
+        free(procs);
+        return match;
     }
     return 0;
 }
@@ -2630,6 +2675,7 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
     }
 
     if (exitCode != 0) {
+        if (exitCode != 1 && error) *error = [NSString stringWithFormat:@"dpkg status exited %d", exitCode];
         return NO;
     }
 
@@ -2675,8 +2721,13 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
         return NO;
     }
 
-    if ([self debPackageInstalled:packageId statusOutput:nil error:nil]) {
+    NSString *verificationError = nil;
+    if ([self debPackageInstalled:packageId statusOutput:nil error:&verificationError]) {
         if (error) *error = [NSString stringWithFormat:@"dpkg remove completed but package is still installed: %@", packageId];
+        return NO;
+    }
+    if (verificationError.length) {
+        if (error) *error = verificationError;
         return NO;
     }
 
@@ -2790,7 +2841,9 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
     // Also run uicache -u if bundle container was removed on disk
     NSDictionary *appInfo = [self appInfoForBundleId:bundleId error:nil];
     NSString *bundlePath = [appInfo[@"bundle_path"] isKindOfClass:[NSString class]] ? appInfo[@"bundle_path"] : nil;
-    if (bundlePath.length > 0) {
+    struct stat bundleStat;
+    if (bundlePath.length && lstat(bundlePath.fileSystemRepresentation, &bundleStat) != 0 &&
+        errno == ENOENT) {
         NSString *uicacheBin = MCPResolvedJailbreakPath(@"/usr/bin/uicache");
         if ([[NSFileManager defaultManager] isExecutableFileAtPath:uicacheBin]) {
             NSString *uiOut = nil;

@@ -401,7 +401,10 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     MCPTryEnsureProcessDebugged(pid);
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t result = task_for_pid(mach_task_self(), pid, &task);
-    if (result != KERN_SUCCESS && error) *error = MCPMachError(result);
+    if (result != KERN_SUCCESS) {
+        if (error) *error = MCPMachError(result);
+        return MACH_PORT_NULL;
+    }
     return task;
 }
 
@@ -412,10 +415,15 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     }
     mach_port_t task = [self taskForPID:pid error:error];
     if (task == MACH_PORT_NULL) return nil;
-    NSMutableData *data = [NSMutableData dataWithLength:length];
+    NSMutableData *data = nil;
     mach_vm_size_t actual = 0;
-    kern_return_t result = mach_vm_read_overwrite(task, address, length, (mach_vm_address_t)data.mutableBytes, &actual);
-    mach_port_deallocate(mach_task_self(), task);
+    kern_return_t result = KERN_FAILURE;
+    @try {
+        data = [NSMutableData dataWithLength:length];
+        result = mach_vm_read_overwrite(task, address, length, (mach_vm_address_t)data.mutableBytes, &actual);
+    } @finally {
+        mach_port_deallocate(mach_task_self(), task);
+    }
     if (result != KERN_SUCCESS) {
         if (error) *error = MCPMachError(result);
         return nil;
@@ -434,6 +442,14 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
         return nil;
     }
 
+    uint64_t pageSize = (uint64_t)getpagesize();
+    if (!pageSize) pageSize = 16384ULL;
+    uint64_t endAddr = address + (uint64_t)data.length;
+    if (endAddr > UINT64_MAX - (pageSize - 1ULL)) {
+        if (error) *error = @"page-aligned end address overflows uint64";
+        return nil;
+    }
+
     mach_vm_address_t regionAddr = (mach_vm_address_t)address;
     mach_vm_size_t regionSize = 0;
     vm_region_basic_info_data_64_t info;
@@ -443,10 +459,8 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     vm_prot_t origProt = (krRegion == KERN_SUCCESS) ? info.protection : VM_PROT_READ;
 
-    uint64_t pageSize = (uint64_t)getpagesize();
-    if (!pageSize) pageSize = 16384ULL;
     mach_vm_address_t pageStart = (mach_vm_address_t)(address & ~(pageSize - 1ULL));
-    mach_vm_address_t pageEnd = (mach_vm_address_t)((address + data.length + pageSize - 1ULL) & ~(pageSize - 1ULL));
+    mach_vm_address_t pageEnd = (mach_vm_address_t)((endAddr + (pageSize - 1ULL)) & ~(pageSize - 1ULL));
     mach_vm_size_t pageSpan = pageEnd - pageStart;
 
     BOOL changedProt = NO;
@@ -510,8 +524,12 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     }
     mach_port_t task = [self taskForPID:pid error:error];
     if (task == MACH_PORT_NULL) return nil;
-    NSDictionary *res = [self protectWriteTask:task pid:pid address:address data:data error:error];
-    mach_port_deallocate(mach_task_self(), task);
+    NSDictionary *res = nil;
+    @try {
+        res = [self protectWriteTask:task pid:pid address:address data:data error:error];
+    } @finally {
+        mach_port_deallocate(mach_task_self(), task);
+    }
     return res;
 }
 
@@ -526,49 +544,51 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     mach_port_t task = [self taskForPID:pid error:error];
     if (task == MACH_PORT_NULL) return nil;
 
-    MCPTryEnsureProcessDebugged(pid);
     NSMutableArray<NSDictionary *> *results = [NSMutableArray arrayWithCapacity:patches.count];
     NSUInteger patchedCount = 0;
+    @try {
+        MCPTryEnsureProcessDebugged(pid);
 
-    for (NSDictionary *item in patches) {
-        if (![item isKindOfClass:[NSDictionary class]]) continue;
-        NSString *addrStr = item[@"slot_address"] ?: item[@"address"];
-        if (![addrStr isKindOfClass:[NSString class]] || !addrStr.length) continue;
-        const char *cs = addrStr.UTF8String;
-        char *end = NULL;
-        uint64_t addr = strtoull(cs, &end, 0);
-        if (!addr) continue;
+        for (NSDictionary *item in patches) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSString *addrStr = item[@"slot_address"] ?: item[@"address"];
+            if (![addrStr isKindOfClass:[NSString class]] || !addrStr.length) continue;
+            const char *cs = addrStr.UTF8String;
+            char *end = NULL;
+            uint64_t addr = strtoull(cs, &end, 0);
+            if (!addr) continue;
 
-        NSData *patchData = nil;
-        NSString *b64 = item[@"bytes_base64"] ?: item[@"data"];
-        if ([b64 isKindOfClass:[NSString class]] && b64.length) {
-            patchData = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
-        }
-        if (!patchData.length) {
-            NSString *valStr = item[@"replacement_value"] ?: item[@"original_value"];
-            if ([valStr isKindOfClass:[NSString class]] && valStr.length) {
-                uint64_t rawVal = strtoull(valStr.UTF8String, NULL, 0);
-                uint64_t leVal = OSSwapHostToLittleInt64(rawVal);
-                patchData = [NSData dataWithBytes:&leVal length:sizeof(leVal)];
+            NSData *patchData = nil;
+            NSString *b64 = item[@"bytes_base64"] ?: item[@"data"];
+            if ([b64 isKindOfClass:[NSString class]] && b64.length) {
+                patchData = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+            }
+            if (!patchData.length) {
+                NSString *valStr = item[@"replacement_value"] ?: item[@"original_value"];
+                if ([valStr isKindOfClass:[NSString class]] && valStr.length) {
+                    uint64_t rawVal = strtoull(valStr.UTF8String, NULL, 0);
+                    uint64_t leVal = OSSwapHostToLittleInt64(rawVal);
+                    patchData = [NSData dataWithBytes:&leVal length:sizeof(leVal)];
+                }
+            }
+            if (!patchData.length) continue;
+
+            NSString *slotErr = nil;
+            NSDictionary *one = [self protectWriteTask:task pid:pid address:addr data:patchData error:&slotErr];
+            if (one && [one[@"verified"] boolValue]) {
+                patchedCount++;
+                [results addObject:one];
+            } else {
+                [results addObject:@{
+                    @"address": [NSString stringWithFormat:@"0x%llx", addr],
+                    @"ok": @NO,
+                    @"error": slotErr ?: @"patch verification failed"
+                }];
             }
         }
-        if (!patchData.length) continue;
-
-        NSString *slotErr = nil;
-        NSDictionary *one = [self protectWriteTask:task pid:pid address:addr data:patchData error:&slotErr];
-        if (one && [one[@"verified"] boolValue]) {
-            patchedCount++;
-            [results addObject:one];
-        } else {
-            [results addObject:@{
-                @"address": [NSString stringWithFormat:@"0x%llx", addr],
-                @"ok": @NO,
-                @"error": slotErr ?: @"patch verification failed"
-            }];
-        }
+    } @finally {
+        mach_port_deallocate(mach_task_self(), task);
     }
-
-    mach_port_deallocate(mach_task_self(), task);
     return @{
         @"pid": @(pid),
         @"patched_count": @(patchedCount),
@@ -590,49 +610,52 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     uint64_t totalBytesScanned = 0;
     const uint64_t maxScanBytes = 32ULL * 1024ULL * 1024ULL;
     BOOL complete = YES;
-    while (cursor < end && regions++ < 4096 && matches.count < 1000 && totalBytesScanned < maxScanBytes) {
-        mach_vm_address_t region = cursor;
-        mach_vm_size_t regionSize = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t object = MACH_PORT_NULL;
-        kern_return_t kr = mach_vm_region(task, &region, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
-        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
-        if (kr != KERN_SUCCESS || !regionSize || region > UINT64_MAX - regionSize) {
-            complete = (region >= end || kr == KERN_INVALID_ADDRESS);
-            break;
-        }
-        if (region >= end) break;
-        mach_vm_address_t regionEnd = MIN(end, region + regionSize);
-        mach_vm_address_t position = MAX(cursor, region);
-        if ((info.protection & VM_PROT_READ) && position < regionEnd) {
-            while (position < regionEnd && matches.count < 1000 && totalBytesScanned < maxScanBytes) {
-                mach_vm_size_t amount = MIN((mach_vm_size_t)65536, regionEnd - position);
-                NSMutableData *block = [NSMutableData dataWithLength:(NSUInteger)amount];
-                mach_vm_size_t actual = 0;
-                kr = mach_vm_read_overwrite(task, position, amount, (mach_vm_address_t)block.mutableBytes, &actual);
-                if (kr != KERN_SUCCESS || actual == 0) {
-                    break;
-                }
-                totalBytesScanned += actual;
-                const uint8_t *bytes = block.bytes;
-                for (NSUInteger i = 0; i + data.length <= actual && matches.count < 1000; i++) {
-                    if (memcmp(bytes + i, data.bytes, data.length) == 0) [matches addObject:[NSString stringWithFormat:@"0x%llx", position + i]];
-                }
-                if (actual <= data.length - 1) {
-                    break;
-                }
-                if (position + actual >= regionEnd) break;
-                position += actual - (data.length - 1);
+    @try {
+        while (cursor < end && regions++ < 4096 && matches.count < 1000 && totalBytesScanned < maxScanBytes) {
+            mach_vm_address_t region = cursor;
+            mach_vm_size_t regionSize = 0;
+            vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            kern_return_t kr = mach_vm_region(task, &region, &regionSize, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+            if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+            if (kr != KERN_SUCCESS || !regionSize || region > UINT64_MAX - regionSize) {
+                complete = (region >= end || kr == KERN_INVALID_ADDRESS);
+                break;
             }
-            if (totalBytesScanned >= maxScanBytes && position < regionEnd) {
-                complete = NO;
+            if (region >= end) break;
+            mach_vm_address_t regionEnd = MIN(end, region + regionSize);
+            mach_vm_address_t position = MAX(cursor, region);
+            if ((info.protection & VM_PROT_READ) && position < regionEnd) {
+                while (position < regionEnd && matches.count < 1000 && totalBytesScanned < maxScanBytes) {
+                    mach_vm_size_t amount = MIN((mach_vm_size_t)65536, regionEnd - position);
+                    NSMutableData *block = [NSMutableData dataWithLength:(NSUInteger)amount];
+                    mach_vm_size_t actual = 0;
+                    kr = mach_vm_read_overwrite(task, position, amount, (mach_vm_address_t)block.mutableBytes, &actual);
+                    if (kr != KERN_SUCCESS || actual == 0) {
+                        break;
+                    }
+                    totalBytesScanned += actual;
+                    const uint8_t *bytes = block.bytes;
+                    for (NSUInteger i = 0; i + data.length <= actual && matches.count < 1000; i++) {
+                        if (memcmp(bytes + i, data.bytes, data.length) == 0) [matches addObject:[NSString stringWithFormat:@"0x%llx", position + i]];
+                    }
+                    if (actual <= data.length - 1) {
+                        break;
+                    }
+                    if (position + actual >= regionEnd) break;
+                    position += actual - (data.length - 1);
+                }
+                if (totalBytesScanned >= maxScanBytes && position < regionEnd) {
+                    complete = NO;
+                }
             }
+            if (regionEnd <= cursor) break;
+            cursor = regionEnd;
         }
-        if (regionEnd <= cursor) break;
-        cursor = regionEnd;
+    } @finally {
+        mach_port_deallocate(mach_task_self(), task);
     }
-    mach_port_deallocate(mach_task_self(), task);
     BOOL limited = matches.count >= 1000 || regions > 4096;
     return @{@"matches": matches, @"limited": @(limited), @"complete": @(complete && !limited)};
 }
@@ -642,71 +665,73 @@ static NSArray<NSDictionary *> *MCPRemoteReadIvarList(mach_port_t task, uint64_t
     mach_port_t task = [self taskForPID:pid error:error];
     if (task == MACH_PORT_NULL) return nil;
 
-    uint64_t vaMask = MCPComputeRemoteVAMask(task);
-    NSMutableArray<NSDictionary *> *images = [NSMutableArray array];
-    task_dyld_info_data_t dyldInfo = {0};
-    mach_msg_type_number_t dyldCount = TASK_DYLD_INFO_COUNT;
-    if (task_info(task, TASK_DYLD_INFO, (task_info_t)&dyldInfo, &dyldCount) == KERN_SUCCESS &&
-        dyldInfo.all_image_info_addr != 0) {
-        MCPRemoteDyldAllImageInfos allInfos = {0};
-        if (MCPRemoteReadExact(task, dyldInfo.all_image_info_addr, &allInfos, sizeof(allInfos), vaMask) &&
-            allInfos.infoArray != 0 && allInfos.infoArrayCount > 0) {
-            uint32_t imgCount = MIN(allInfos.infoArrayCount, 1024U);
-            NSMutableData *arrData = [NSMutableData dataWithLength:imgCount * sizeof(MCPRemoteDyldImageInfo)];
-            if (MCPRemoteReadExact(task, allInfos.infoArray, arrData.mutableBytes, arrData.length, vaMask)) {
-                const MCPRemoteDyldImageInfo *entries = arrData.bytes;
-                for (uint32_t i = 0; i < imgCount; i++) {
-                    uint64_t base = MCPStripPAC(entries[i].imageLoadAddress, vaMask);
-                    NSString *path = MCPRemoteReadCString(task, entries[i].imageFilePath, 512, vaMask) ?: @"";
-                    if (base) [images addObject:@{@"base": @(base), @"path": path}];
+    NSMutableArray<NSDictionary *> *regions = [NSMutableArray array];
+    BOOL truncated = NO;
+    @try {
+        uint64_t vaMask = MCPComputeRemoteVAMask(task);
+        NSMutableArray<NSDictionary *> *images = [NSMutableArray array];
+        task_dyld_info_data_t dyldInfo = {0};
+        mach_msg_type_number_t dyldCount = TASK_DYLD_INFO_COUNT;
+        if (task_info(task, TASK_DYLD_INFO, (task_info_t)&dyldInfo, &dyldCount) == KERN_SUCCESS &&
+            dyldInfo.all_image_info_addr != 0) {
+            MCPRemoteDyldAllImageInfos allInfos = {0};
+            if (MCPRemoteReadExact(task, dyldInfo.all_image_info_addr, &allInfos, sizeof(allInfos), vaMask) &&
+                allInfos.infoArray != 0 && allInfos.infoArrayCount > 0) {
+                uint32_t imgCount = MIN(allInfos.infoArrayCount, 1024U);
+                NSMutableData *arrData = [NSMutableData dataWithLength:imgCount * sizeof(MCPRemoteDyldImageInfo)];
+                if (MCPRemoteReadExact(task, allInfos.infoArray, arrData.mutableBytes, arrData.length, vaMask)) {
+                    const MCPRemoteDyldImageInfo *entries = arrData.bytes;
+                    for (uint32_t i = 0; i < imgCount; i++) {
+                        uint64_t base = MCPStripPAC(entries[i].imageLoadAddress, vaMask);
+                        NSString *path = MCPRemoteReadCString(task, entries[i].imageFilePath, 512, vaMask) ?: @"";
+                        if (base) [images addObject:@{@"base": @(base), @"path": path}];
+                    }
                 }
             }
         }
-    }
 
-    NSMutableArray<NSDictionary *> *regions = [NSMutableArray array];
-    mach_vm_address_t cursor = 0;
-    BOOL truncated = NO;
-    for (NSUInteger step = 0; step < 8192; step++) {
-        mach_vm_address_t addr = cursor;
-        mach_vm_size_t size = 0;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj = MACH_PORT_NULL;
-        kern_return_t kr = mach_vm_region(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj);
-        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (kr != KERN_SUCCESS || size == 0) break;
+        mach_vm_address_t cursor = 0;
+        for (NSUInteger step = 0; step < 8192; step++) {
+            mach_vm_address_t addr = cursor;
+            mach_vm_size_t size = 0;
+            vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t obj = MACH_PORT_NULL;
+            kern_return_t kr = mach_vm_region(task, &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &obj);
+            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+            if (kr != KERN_SUCCESS || size == 0) break;
 
-        if (regions.count >= limit) {
-            truncated = YES;
-            break;
-        }
-
-        NSString *matchedImage = nil;
-        for (NSDictionary *img in images) {
-            uint64_t b = [img[@"base"] unsignedLongLongValue];
-            if (b >= addr && b < addr + size) {
-                matchedImage = img[@"path"];
+            if (regions.count >= limit) {
+                truncated = YES;
                 break;
             }
+
+            NSString *matchedImage = nil;
+            for (NSDictionary *img in images) {
+                uint64_t b = [img[@"base"] unsignedLongLongValue];
+                if (b >= addr && b < addr + size) {
+                    matchedImage = img[@"path"];
+                    break;
+                }
+            }
+
+            NSMutableDictionary *entry = [@{
+                @"start": [NSString stringWithFormat:@"0x%llx", (unsigned long long)addr],
+                @"end": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(addr + size)],
+                @"size": @(size),
+                @"protection": MCPVMProtString(info.protection),
+                @"max_protection": MCPVMProtString(info.max_protection),
+                @"shared": @(info.shared ? YES : NO)
+            } mutableCopy];
+            if (matchedImage.length) entry[@"image"] = matchedImage;
+            [regions addObject:entry];
+
+            if (addr > UINT64_MAX - size) break;
+            cursor = addr + size;
         }
-
-        NSMutableDictionary *entry = [@{
-            @"start": [NSString stringWithFormat:@"0x%llx", (unsigned long long)addr],
-            @"end": [NSString stringWithFormat:@"0x%llx", (unsigned long long)(addr + size)],
-            @"size": @(size),
-            @"protection": MCPVMProtString(info.protection),
-            @"max_protection": MCPVMProtString(info.max_protection),
-            @"shared": @(info.shared ? YES : NO)
-        } mutableCopy];
-        if (matchedImage.length) entry[@"image"] = matchedImage;
-        [regions addObject:entry];
-
-        if (addr > UINT64_MAX - size) break;
-        cursor = addr + size;
+    } @finally {
+        mach_port_deallocate(mach_task_self(), task);
     }
-
-    mach_port_deallocate(mach_task_self(), task);
     return @{
         @"pid": @(pid),
         @"count": @(regions.count),

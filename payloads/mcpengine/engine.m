@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <errno.h>
 #include <limits.h>
@@ -80,9 +81,18 @@ static NSData *MEReply(NSData *line) {
     } @catch (NSException *e) {
         reply = @{@"id":requestID,@"ok":@NO,@"error":e.reason ?: @"Operation failed"};
     }
-    NSData *json = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
-    if (!json || json.length >= ME_MAX_FRAME)
-        json = [NSJSONSerialization dataWithJSONObject:@{@"id":requestID,@"ok":@NO,@"error":@"Response exceeds frame limit; reduce limit"} options:0 error:NULL];
+    NSData *json = nil;
+    @try {
+        if ([NSJSONSerialization isValidJSONObject:reply]) {
+            json = [NSJSONSerialization dataWithJSONObject:reply options:0 error:NULL];
+        }
+    } @catch (__unused NSException *jsonEx) {
+        json = nil;
+    }
+    if (!json || json.length >= ME_MAX_FRAME) {
+        NSString *errMsg = json ? @"Response exceeds frame limit; reduce limit" : @"Response contains non-JSON value";
+        json = [NSJSONSerialization dataWithJSONObject:@{@"id":requestID,@"ok":@NO,@"error":errMsg} options:0 error:NULL];
+    }
     NSMutableData *out = [json mutableCopy];
     [out appendBytes:"\n" length:1]; return out;
 }
@@ -161,6 +171,7 @@ static void *MEWorker(void *unused) {
             if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) return MEStartupStop(__LINE__,errno);
             int probe = socket(AF_UNIX,SOCK_STREAM,0);
             if (probe < 0) return MEStartupStop(__LINE__,errno);
+            fcntl(probe, F_SETFD, FD_CLOEXEC);
             int rc = connect(probe,(struct sockaddr *)&addr,sizeof(addr));
             int err = errno; close(probe);
             if (!rc || (err != ECONNREFUSED && err != ENOENT)) return MEStartupStop(__LINE__,errno);
@@ -168,6 +179,7 @@ static void *MEWorker(void *unused) {
         } else if (errno != ENOENT) return MEStartupStop(__LINE__,errno);
         int fd = socket(AF_UNIX,SOCK_STREAM,0);
         if (fd < 0) return MEStartupStop(__LINE__,errno);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
         MEStartupSet("bind/chmod/listen",p);
         if (bind(fd,(struct sockaddr *)&addr,sizeof(addr)) || chmod(p,0600) || listen(fd,4)) { close(fd); return MEStartupStop(__LINE__,errno); }
         MEStartupSet("listening",p);
@@ -175,6 +187,7 @@ static void *MEWorker(void *unused) {
         for (;;) {
             int client = accept(fd,NULL,NULL);
             if (client < 0) { if (errno == EINTR) continue; break; }
+            fcntl(client, F_SETFD, FD_CLOEXEC);
             @autoreleasepool { MEClient(client); }
             close(client);
         }

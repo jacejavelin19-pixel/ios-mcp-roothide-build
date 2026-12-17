@@ -13,6 +13,7 @@
 #import <string.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
+#import <sys/time.h>
 #import <sys/un.h>
 #import <sys/wait.h>
 #import <unistd.h>
@@ -1860,8 +1861,15 @@ int main(int argc, const char *argv[]) {
 
             int fd = socket(AF_UNIX, SOCK_STREAM, 0);
             if (fd < 0) return MCPAMFail([NSString stringWithFormat:@"socket(AF_UNIX) failed: %s", strerror(errno)]);
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
             int noSigPipe = 1;
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+            struct timeval tv;
+            tv.tv_sec = timeoutMs / 1000;
+            tv.tv_usec = (suseconds_t)((timeoutMs % 1000) * 1000);
+            if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_sec = 1;
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
             if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
                 int e = errno;
@@ -1890,11 +1898,12 @@ int main(int argc, const char *argv[]) {
                 wrem -= (size_t)w;
             }
 
+            static const NSUInteger kMaxRespBytes = 16U * 1024U * 1024U;
             NSMutableData *respBuf = [NSMutableData data];
-            CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)timeoutMs / 1000.0);
+            NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + ((double)timeoutMs / 1000.0);
             BOOL gotNewline = NO;
             while (!gotNewline) {
-                double remSec = deadline - CFAbsoluteTimeGetCurrent();
+                double remSec = deadline - NSProcessInfo.processInfo.systemUptime;
                 if (remSec <= 0) {
                     close(fd);
                     return MCPAMFail(@"timed out waiting for Frida Gadget Unix socket RPC response");
@@ -1910,14 +1919,16 @@ int main(int argc, const char *argv[]) {
                 ssize_t r = recv(fd, rbuf, sizeof(rbuf), 0);
                 if (r < 0 && errno == EINTR) continue;
                 if (r <= 0) break;
-                [respBuf appendBytes:rbuf length:(NSUInteger)r];
-                const uint8_t *rb = respBuf.bytes;
-                for (NSUInteger i = 0; i < respBuf.length; i++) {
-                    if (rb[i] == '\n') {
-                        gotNewline = YES;
-                        respBuf.length = i;
-                        break;
-                    }
+                const uint8_t *nl = memchr(rbuf, '\n', (size_t)r);
+                NSUInteger take = nl ? (NSUInteger)(nl - rbuf) : (NSUInteger)r;
+                if (respBuf.length + take > kMaxRespBytes) {
+                    close(fd);
+                    return MCPAMFail(@"Frida Gadget Unix socket RPC response exceeded 16 MiB limit");
+                }
+                if (take > 0) [respBuf appendBytes:rbuf length:take];
+                if (nl) {
+                    gotNewline = YES;
+                    break;
                 }
             }
             close(fd);

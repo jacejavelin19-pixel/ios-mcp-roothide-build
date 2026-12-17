@@ -2,6 +2,9 @@
 #import "MCPMachOUtil.h"
 #import "MCPProcessUtil.h"
 #import <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <errno.h>
 #import <mach-o/dyld.h>
 
 static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint64_t imageOffset) {
@@ -16,6 +19,7 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
             [loadedPath.lastPathComponent isEqualToString:imagePath.lastPathComponent]) {
             const struct mach_header *hdr = _dyld_get_image_header(i);
             if (!hdr) continue;
+            if (imageOffset > UINTPTR_MAX - (uintptr_t)hdr) return nil;
             uintptr_t targetAddr = (uintptr_t)hdr + (uintptr_t)imageOffset;
             Dl_info info;
             if (dladdr((const void *)targetAddr, &info) != 0 && info.dli_sname && info.dli_fbase == hdr) {
@@ -53,7 +57,7 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
     if (!resolved.length) resolved = path;
     if (outResolved) *outResolved = resolved;
 
-    NSData *data = [NSData dataWithContentsOfFile:resolved];
+    NSData *data = [NSData dataWithContentsOfFile:resolved options:NSDataReadingMappedIfSafe error:NULL];
     if (data.length > 0) return data;
 
     NSData *rootData = nil;
@@ -68,6 +72,10 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
                               &truncated,
                               &code,
                               &runErr) && code == 0 && rootData.length > 0) {
+        if (truncated) {
+            if (error) *error = @"Crash log was truncated during helper read";
+            return nil;
+        }
         return rootData;
     }
 
@@ -105,7 +113,8 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
                                   &runErr) && code == 0 && outStr.length > 0) {
                 NSData *d = [outStr dataUsingEncoding:NSUTF8StringEncoding];
                 NSDictionary *resp = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
-                NSDictionary *resMap = [resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : nil;
+                NSDictionary *resMap = [resp isKindOfClass:NSDictionary.class] &&
+                    [resp[@"result"] isKindOfClass:NSDictionary.class] ? resp[@"result"] : nil;
                 for (NSString *k in resMap) {
                     uint64_t offVal = strtoull(k.UTF8String, NULL, 10);
                     if ([resMap[k] isKindOfClass:[NSDictionary class]]) {
@@ -148,7 +157,8 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
     for (NSUInteger tIdx = 0; tIdx < rawThreads.count; tIdx++) {
         NSDictionary *th = [rawThreads[tIdx] isKindOfClass:[NSDictionary class]] ? rawThreads[tIdx] : nil;
         if (!th) continue;
-        BOOL isTriggered = [th[@"triggered"] boolValue] || ((NSInteger)tIdx == faultingThread);
+        BOOL isTriggered = ([th[@"triggered"] respondsToSelector:@selector(boolValue)] &&
+                            [th[@"triggered"] boolValue]) || ((NSInteger)tIdx == faultingThread);
         if (!allThreads && !isTriggered && faultingThread >= 0) continue;
 
         NSArray *frames = [th[@"frames"] isKindOfClass:[NSArray class]] ? th[@"frames"] : @[];
@@ -164,6 +174,11 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
             NSUInteger imgIdx = [fr[@"imageIndex"] unsignedIntegerValue];
             uint64_t imgOff = [fr[@"imageOffset"] unsignedLongLongValue];
             if (imgIdx >= usedImages.count) continue;
+            id image = usedImages[imgIdx];
+            if (![image isKindOfClass:NSDictionary.class]) continue;
+            id base = image[@"base"];
+            if ([base respondsToSelector:@selector(unsignedLongLongValue)] &&
+                imgOff > UINT64_MAX - [base unsignedLongLongValue]) continue;
             NSMutableSet<NSNumber *> *set = offsetsByImg[@(imgIdx)];
             if (!set) {
                 set = [NSMutableSet set];
@@ -193,7 +208,8 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
     for (NSUInteger tIdx = 0; tIdx < rawThreads.count; tIdx++) {
         NSDictionary *th = [rawThreads[tIdx] isKindOfClass:[NSDictionary class]] ? rawThreads[tIdx] : nil;
         if (!th) continue;
-        BOOL isTriggered = [th[@"triggered"] boolValue] || ((NSInteger)tIdx == faultingThread);
+        BOOL isTriggered = ([th[@"triggered"] respondsToSelector:@selector(boolValue)] &&
+                            [th[@"triggered"] boolValue]) || ((NSInteger)tIdx == faultingThread);
         if (!allThreads && !isTriggered && faultingThread >= 0) continue;
 
         NSArray *frames = [th[@"frames"] isKindOfClass:[NSArray class]] ? th[@"frames"] : @[];
@@ -203,7 +219,6 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
         for (NSUInteger fIdx = 0; fIdx < limit; fIdx++) {
             NSDictionary *fr = [frames[fIdx] isKindOfClass:[NSDictionary class]] ? frames[fIdx] : nil;
             if (!fr) continue;
-            totalFrames++;
 
             NSUInteger imgIdx = [fr[@"imageIndex"] respondsToSelector:@selector(unsignedIntegerValue)]
                 ? [fr[@"imageIndex"] unsignedIntegerValue]
@@ -221,6 +236,8 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
             uint64_t imgBase = [img[@"base"] respondsToSelector:@selector(unsignedLongLongValue)]
                 ? [img[@"base"] unsignedLongLongValue]
                 : 0;
+            if (imgOff > UINT64_MAX - imgBase) continue;
+            totalFrames++;
             uint64_t pc = imgBase + imgOff;
 
             NSString *sym = [fr[@"symbol"] isKindOfClass:[NSString class]] ? fr[@"symbol"] : nil;
@@ -298,7 +315,7 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
                               maxFrames:(NSUInteger)maxFrames
                                   error:(NSString **)error {
     NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSMutableDictionary<NSString *, NSDictionary *> *imagesByName = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSArray *, NSDictionary *> *imagesByName = [NSMutableDictionary dictionary];
     NSMutableArray<NSDictionary *> *rawFrames = [NSMutableArray array];
 
     NSRegularExpression *imgRe = [NSRegularExpression regularExpressionWithPattern:
@@ -321,17 +338,22 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
                 NSString *name = [line substringWithRange:[m rangeAtIndex:3]];
                 NSString *arch = [line substringWithRange:[m rangeAtIndex:4]];
                 NSString *path = [[line substringWithRange:[m rangeAtIndex:5]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                errno = 0;
                 uint64_t base = strtoull(baseHex.UTF8String, NULL, 16);
-                imagesByName[name] = @{@"base": @(base), @"arch": arch, @"path": path, @"name": name};
+                uint64_t end = strtoull([line substringWithRange:[m rangeAtIndex:2]].UTF8String, NULL, 16);
+                if (errno == ERANGE || end < base) continue;
+                imagesByName[@[name, @(base)]] = @{@"base": @(base), @"end": @(end), @"arch": arch, @"path": path, @"name": name};
             }
         } else if (rawFrames.count < maxFrames) {
             NSTextCheckingResult *fm = [frameRe firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
             if (fm && fm.numberOfRanges >= 6) {
                 NSUInteger idx = (NSUInteger)[[line substringWithRange:[fm rangeAtIndex:1]] integerValue];
                 NSString *imgName = [line substringWithRange:[fm rangeAtIndex:2]];
+                errno = 0;
                 uint64_t pc = strtoull([line substringWithRange:[fm rangeAtIndex:3]].UTF8String, NULL, 16);
                 uint64_t base = strtoull([line substringWithRange:[fm rangeAtIndex:4]].UTF8String, NULL, 16);
                 uint64_t off = strtoull([line substringWithRange:[fm rangeAtIndex:5]].UTF8String, NULL, 10);
+                if (errno == ERANGE || pc < base || pc - base != off) continue;
                 [rawFrames addObject:@{
                     @"index": @(idx),
                     @"image_name": imgName,
@@ -348,17 +370,17 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
         return nil;
     }
 
-    NSMutableDictionary<NSString *, NSMutableSet<NSNumber *> *> *offsByImg = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSArray *, NSMutableSet<NSNumber *> *> *offsByImg = [NSMutableDictionary dictionary];
     for (NSDictionary *rf in rawFrames) {
-        NSString *name = rf[@"image_name"];
-        if (!imagesByName[name]) continue;
+        NSArray *name = @[rf[@"image_name"], rf[@"base"]];
+        if (!imagesByName[name] || [rf[@"pc"] unsignedLongLongValue] > [imagesByName[name][@"end"] unsignedLongLongValue]) continue;
         NSMutableSet *s = offsByImg[name];
         if (!s) { s = [NSMutableSet set]; offsByImg[name] = s; }
         [s addObject:rf[@"offset"]];
     }
 
-    NSMutableDictionary<NSString *, NSDictionary<NSNumber *, NSDictionary *> *> *symByImg = [NSMutableDictionary dictionary];
-    for (NSString *name in offsByImg) {
+    NSMutableDictionary<NSArray *, NSDictionary<NSNumber *, NSDictionary *> *> *symByImg = [NSMutableDictionary dictionary];
+    for (NSArray *name in offsByImg) {
         NSDictionary *img = imagesByName[name];
         symByImg[name] = [self symbolicateImagePath:img[@"path"] arch:img[@"arch"] offsets:offsByImg[name].allObjects];
     }
@@ -370,7 +392,10 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
         uint64_t pc = [rf[@"pc"] unsignedLongLongValue];
         uint64_t base = [rf[@"base"] unsignedLongLongValue];
         uint64_t off = [rf[@"offset"] unsignedLongLongValue];
-        NSDictionary *hit = symByImg[name][@(off)];
+        NSArray *key = @[name, @(base)];
+        NSDictionary *image = imagesByName[key];
+        if (pc > [image[@"end"] unsignedLongLongValue]) image = nil;
+        NSDictionary *hit = image ? symByImg[key][@(off)] : nil;
         NSString *sym = hit[@"symbol"] ?: @"";
         uint64_t symOff = [hit[@"symbol_offset"] unsignedLongLongValue];
         NSString *src = hit[@"source"] ?: @"unsymbolicated";
@@ -381,7 +406,7 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
         [outFrames addObject:@{
             @"index": rf[@"index"],
             @"image_name": name,
-            @"image_path": imagesByName[name][@"path"] ?: @"",
+            @"image_path": image[@"path"] ?: @"",
             @"image_base": [NSString stringWithFormat:@"0x%llx", (unsigned long long)base],
             @"image_offset": @(off),
             @"address": [NSString stringWithFormat:@"0x%llx", (unsigned long long)pc],
@@ -424,15 +449,9 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
     NSData *data = [self readCrashDataAtPath:logPath resolvedPath:&resolvedPath error:error];
     if (!data) return nil;
 
-    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!text.length) {
-        if (error) *error = @"Crash report is empty or not valid UTF-8";
-        return nil;
-    }
-
     // Try single JSON object first
     id singleObj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    if ([singleObj isKindOfClass:[NSDictionary class]] && singleObj[@"threads"]) {
+    if ([singleObj isKindOfClass:[NSDictionary class]] && [singleObj[@"threads"] isKindOfClass:NSArray.class]) {
         return [self symbolicateIPSHeader:@{}
                                      body:singleObj
                                   logPath:logPath
@@ -440,6 +459,13 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
                                allThreads:allThreads
                                 maxFrames:maxFrames];
     }
+
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text.length) {
+        if (error) *error = @"Crash report is empty or not valid UTF-8";
+        return nil;
+    }
+
 
     // Try iOS 15-18 .ips v2 two-JSON-object format (line 1 header JSON + remaining payload JSON)
     NSRange nl = [text rangeOfString:@"\n"];
@@ -450,7 +476,7 @@ static NSDictionary *MCPSymbolicateInLocalSharedCache(NSString *imagePath, uint6
         NSData *d2 = [rest dataUsingEncoding:NSUTF8StringEncoding];
         NSDictionary *meta = d1 ? [NSJSONSerialization JSONObjectWithData:d1 options:0 error:NULL] : nil;
         NSDictionary *body = d2 ? [NSJSONSerialization JSONObjectWithData:d2 options:0 error:NULL] : nil;
-        if ([meta isKindOfClass:[NSDictionary class]] && [body isKindOfClass:[NSDictionary class]] && body[@"threads"]) {
+        if ([meta isKindOfClass:[NSDictionary class]] && [body isKindOfClass:[NSDictionary class]] && [body[@"threads"] isKindOfClass:NSArray.class]) {
             return [self symbolicateIPSHeader:meta
                                          body:body
                                       logPath:logPath

@@ -4,8 +4,12 @@
 #import "MCPProcessUtil.h"
 #import <Security/Security.h>
 #import <stdlib.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <string.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
+#import <sys/time.h>
 #import <sys/un.h>
 #import <poll.h>
 #import <unistd.h>
@@ -1166,8 +1170,15 @@ static NSString *MCPBuildFridaBootScript(NSString *socketPath, NSString *optiona
         strncpy(addr.sun_path, cpath, sizeof(addr.sun_path) - 1);
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
             int one = 1;
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+            struct timeval tv;
+            tv.tv_sec = timeoutMs / 1000;
+            tv.tv_usec = (suseconds_t)((timeoutMs % 1000) * 1000);
+            if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_sec = 1;
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
                 NSMutableData *wire = [jsonData mutableCopy];
                 [wire appendBytes:"\n" length:1];
@@ -1182,11 +1193,13 @@ static NSString *MCPBuildFridaBootScript(NSString *socketPath, NSString *optiona
                     wr -= (size_t)w;
                 }
                 if (sentOK) {
+                    static const NSUInteger kMaxRespBytes = 16U * 1024U * 1024U;
                     NSMutableData *rbuf = [NSMutableData data];
-                    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)timeoutMs / 1000.0);
+                    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + ((double)timeoutMs / 1000.0);
                     BOOL done = NO;
+                    BOOL capExceeded = NO;
                     while (!done) {
-                        double rem = deadline - CFAbsoluteTimeGetCurrent();
+                        double rem = deadline - NSProcessInfo.processInfo.systemUptime;
                         if (rem <= 0) break;
                         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
                         int pr = poll(&pfd, 1, MAX(1, (int)(rem * 1000.0)));
@@ -1196,27 +1209,33 @@ static NSString *MCPBuildFridaBootScript(NSString *socketPath, NSString *optiona
                         ssize_t r = recv(fd, chunk, sizeof(chunk), 0);
                         if (r < 0 && errno == EINTR) continue;
                         if (r <= 0) break;
-                        [rbuf appendBytes:chunk length:(NSUInteger)r];
-                        const uint8_t *b = rbuf.bytes;
-                        for (NSUInteger i = 0; i < rbuf.length; i++) {
-                            if (b[i] == '\n') {
-                                rbuf.length = i;
-                                done = YES;
-                                break;
-                            }
+                        const uint8_t *nl = memchr(chunk, '\n', (size_t)r);
+                        NSUInteger take = nl ? (NSUInteger)(nl - chunk) : (NSUInteger)r;
+                        if (rbuf.length + take > kMaxRespBytes) {
+                            capExceeded = YES;
+                            break;
                         }
+                        if (take > 0) [rbuf appendBytes:chunk length:take];
+                        if (nl) { done = YES; break; }
                     }
                     close(fd);
-                    if (done && rbuf.length > 0) {
-                        NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:rbuf options:0 error:NULL];
-                        if ([parsed isKindOfClass:[NSDictionary class]]) {
-                            return parsed;
-                        }
+                    if (capExceeded) {
+                        if (error) *error = @"Frida RPC response exceeded 16 MiB limit";
+                        return nil;
                     }
-                    fd = -1;
+                    if (!done || rbuf.length == 0) {
+                        if (error) *error = @"Frida RPC response timed out";
+                        return nil;
+                    }
+                    NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:rbuf options:0 error:NULL];
+                    if ([parsed isKindOfClass:[NSDictionary class]]) {
+                        return parsed;
+                    }
+                    if (error) *error = @"Malformed Frida RPC response";
+                    return nil;
                 }
             }
-            if (fd >= 0) close(fd);
+            close(fd);
         }
     }
 

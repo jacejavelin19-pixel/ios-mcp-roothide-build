@@ -489,18 +489,19 @@ static NSDictionary *MEHandleEvalJS(NSDictionary *a) {
                     NSData *scriptData = [script dataUsingEncoding:NSUTF8StringEncoding];
                     NSURL *url = [NSURL URLWithString:@"mcp://eval.js"];
                     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                    __block NSError *execErr = nil;
+                    __block NSError *pendingErr = nil;
                     void (^completion)(NSError *) = ^(NSError *err) {
-                        execErr = err;
+                        pendingErr = err;
                         dispatch_semaphore_signal(sem);
                     };
                     ((void (*)(id, SEL, NSData *, NSURL *, id))objc_msgSend)(bridge, execSel, scriptData, url, completion);
-                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+                    BOOL completed = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) == 0;
+                    NSError *execErr = completed ? pendingErr : nil;
                     return @{
-                        @"ok": @(execErr == nil),
+                        @"ok": @(completed && execErr == nil),
                         @"runtime": @"ReactNative_RCTBridge",
                         @"bridge": [bridge description] ?: @"",
-                        @"error": execErr ? execErr.localizedDescription : [NSNull null]
+                        @"error": !completed ? @"JS evaluation timed out" : (execErr ? (execErr.localizedDescription ?: @"JS error") : [NSNull null])
                     };
                 }
             }
@@ -523,19 +524,21 @@ static NSDictionary *MEHandleEvalJS(NSDictionary *a) {
         if (webViews.count > 0) {
             id targetWV = webViews.firstObject;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block id evalRes = nil;
-            __block NSError *evalErr = nil;
+            __block id pendingRes = nil;
+            __block NSError *pendingErr = nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 SEL evalSel = sel_registerName("evaluateJavaScript:completionHandler:");
                 void (^handler)(id, NSError *) = ^(id res, NSError *err) {
-                    evalRes = res;
-                    evalErr = err;
+                    pendingRes = res;
+                    pendingErr = err;
                     dispatch_semaphore_signal(sem);
                 };
                 ((void (*)(id, SEL, NSString *, id))objc_msgSend)(targetWV, evalSel, script, handler);
             });
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
-            if (!evalErr) {
+            BOOL completed = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))) == 0;
+            id evalRes = completed ? pendingRes : nil;
+            NSError *evalErr = completed ? pendingErr : nil;
+            if (completed && !evalErr) {
                 return @{
                     @"ok": @YES,
                     @"runtime": @"WKWebView",

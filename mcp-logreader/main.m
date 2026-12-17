@@ -20,6 +20,10 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
 
 static NSString *MCPLogReaderJSONString(NSString *s) {
     if (![s isKindOfClass:[NSString class]] || s.length == 0) return @"\"\"";
@@ -59,10 +63,11 @@ int main(int argc, char *argv[]) {
             } else if ([a isEqualToString:@"--seconds"] && i + 1 < argc) {
                 seconds = atof(argv[++i]);
             } else if ([a isEqualToString:@"--max-lines"] && i + 1 < argc) {
-                maxLines = atol(argv[++i]);
+                maxLines = strtol(argv[++i], NULL, 10);
             }
         }
-        if (seconds <= 0) seconds = 5.0;
+        if (!isfinite(seconds) || seconds <= 0) seconds = 5.0;
+        if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return 5;
         if (seconds > 60) seconds = 60;
         if (maxLines <= 0) maxLines = 500;
         if (maxLines > 5000) maxLines = 5000;
@@ -90,13 +95,19 @@ int main(int argc, char *argv[]) {
             ((void(*)(id,SEL,id))objc_msgSend)(stream, sel_registerName("setFilterPredicate:"), p);
         }
 
+        NSObject *gate = [NSObject new];
+        __block BOOL closed = NO;
+        __block BOOL writeFailed = NO;
         __block long count = 0;
         __block BOOL truncated = NO;
         BOOL wantError = [level isEqualToString:@"error"];
         BOOL wantFault = [level isEqualToString:@"fault"];
 
         void (^handler)(id) = ^(id ev) {
-            if (count >= maxLines) { truncated = YES; return; }
+            @autoreleasepool {
+            @synchronized (gate) {
+                if (closed) return;
+            }
 
             unsigned long long logType = 0;
             if ([ev respondsToSelector:@selector(logType)]) {
@@ -117,7 +128,9 @@ int main(int argc, char *argv[]) {
 
             NSString *dateStr = [date isKindOfClass:[NSDate class]] ? date.description : @"";
 
-            printf("{\"process\":%s,\"pid\":%d,\"subsystem\":%s,\"category\":%s,\"level\":\"%s\",\"date\":%s,\"message\":%s}\n",
+            @synchronized (gate) {
+                if (closed) return;
+                int written = printf("{\"process\":%s,\"pid\":%d,\"subsystem\":%s,\"category\":%s,\"level\":\"%s\",\"date\":%s,\"message\":%s}\n",
                    MCPLogReaderJSONString(proc).UTF8String,
                    pid,
                    MCPLogReaderJSONString(sub).UTF8String,
@@ -125,21 +138,39 @@ int main(int argc, char *argv[]) {
                    MCPLogLevelString(logType).UTF8String,
                    MCPLogReaderJSONString(dateStr).UTF8String,
                    MCPLogReaderJSONString(msg).UTF8String);
-            count++;
-            if (count % 20 == 0) fflush(stdout);
+                if (written < 0 || ((count + 1) % 20 == 0 && fflush(stdout) != 0)) {
+                    writeFailed = YES;
+                    closed = YES;
+                    return;
+                }
+                if (++count == maxLines) {
+                    truncated = YES;
+                    closed = YES;
+                }
+            }
+            }
         };
 
         ((void(*)(id,SEL,id))objc_msgSend)(stream, sel_registerName("setEventHandler:"), handler);
         ((void(*)(id,SEL))objc_msgSend)(stream, sel_registerName("activate"));
 
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
+        NSTimeInterval end = NSProcessInfo.processInfo.systemUptime + seconds;
+        for (;;) {
+            NSTimeInterval left = end - NSProcessInfo.processInfo.systemUptime;
+            @synchronized (gate) {
+                if (closed || left <= 0) { closed = YES; break; }
+            }
+            NSDate *until = [NSDate dateWithTimeIntervalSinceNow:MIN(left, 0.05)];
+            if (![[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:until])
+                [NSThread sleepUntilDate:until];
+        }
 
         if ([stream respondsToSelector:@selector(invalidate)]) {
             ((void(*)(id,SEL))objc_msgSend)(stream, sel_registerName("invalidate"));
         }
 
-        printf("{\"_summary\":true,\"count\":%ld,\"truncated\":%s}\n", count, truncated ? "true" : "false");
-        fflush(stdout);
-        return 0;
+        if (writeFailed) return 5;
+        if (printf("{\"_summary\":true,\"count\":%ld,\"truncated\":%s}\n", count, truncated ? "true" : "false") < 0) return 5;
+        return fflush(stdout) == 0 ? 0 : 5;
     }
 }

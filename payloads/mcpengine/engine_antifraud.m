@@ -916,16 +916,21 @@ static nw_connection_t MEAFEgressOpenUpstream(NSString *host, NSString *portStr,
     __block BOOL isReady = NO;
     nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, __unused nw_error_t err) {
         if (state == nw_connection_state_ready) {
-            isReady = YES;
-            if (atomic_exchange(&signaled, 1) == 0) dispatch_semaphore_signal(readySem);
+            if (atomic_exchange(&signaled, 1) == 0) {
+                isReady = YES;
+                dispatch_semaphore_signal(readySem);
+            }
         } else if (state == nw_connection_state_failed || state == nw_connection_state_cancelled) {
             if (atomic_exchange(&signaled, 1) == 0) dispatch_semaphore_signal(readySem);
         }
     });
     nw_connection_start(conn);
-    dispatch_semaphore_wait(readySem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)));
-    if (outReady) *outReady = isReady;
-    if (!isReady) {
+    BOOL completed = (dispatch_semaphore_wait(readySem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC))) == 0);
+    BOOL ready = completed && isReady;
+    if (outReady) *outReady = ready;
+    if (!ready) {
+        atomic_exchange(&signaled, 1);
+        nw_connection_set_state_changed_handler(conn, NULL);
         atomic_fetch_add(&g_af_egress_proxy_fail, 1);
         nw_connection_cancel(conn);
         return nil;
@@ -1000,13 +1005,13 @@ static void MEAFEgressProxyPump(int clientFD, nw_connection_t conn) {
             if (n < 0) break;
             dispatch_data_t chunk = dispatch_data_create(buf, (size_t)n, nwQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             dispatch_semaphore_t sendSem = dispatch_semaphore_create(0);
-            __block BOOL sendOk = YES;
+            __block atomic_int sendState = ATOMIC_VAR_INIT(0);
             nw_connection_send(conn, chunk, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true, ^(nw_error_t sendErr) {
-                if (sendErr) sendOk = NO;
+                atomic_store(&sendState, sendErr ? -1 : 1);
                 dispatch_semaphore_signal(sendSem);
             });
-            dispatch_semaphore_wait(sendSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-            if (!sendOk) break;
+            BOOL sendDone = (dispatch_semaphore_wait(sendSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) == 0);
+            if (!sendDone || atomic_load(&sendState) != 1) break;
         }
         teardown();
     });
@@ -3404,9 +3409,32 @@ NSDictionary *MEAntiFraud(NSString *op, NSDictionary *a) {
         NSString *probeUrl = [a[@"url"] isKindOfClass:[NSString class]] && [a[@"url"] length] > 0
             ? a[@"url"] : @"http://api.ipify.org/?format=text";
         NSURL *u = [NSURL URLWithString:probeUrl];
-        __block NSString *observedIp = @"";
-        __block NSString *errStr = @"";
-        __block NSInteger statusCode = 0;
+
+        NSString *(^validateIPBody)(NSData *, NSString **) = ^NSString *(NSData *data, NSString **nonIPErr) {
+            if (!data || data.length == 0) return @"";
+            if (data.length > 256) {
+                if (nonIPErr) *nonIPErr = @"non-IP response body (possible captive portal)";
+                return @"";
+            }
+            NSString *raw = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            NSString *body = raw ? [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+            if (body.length == 0 || body.length >= 64) {
+                if (body.length > 0 && nonIPErr) *nonIPErr = @"non-IP response body (possible captive portal)";
+                return @"";
+            }
+            const char *cs = body.UTF8String;
+            struct in_addr v4;
+            struct in6_addr v6;
+            if (cs && (inet_pton(AF_INET, cs, &v4) == 1 || inet_pton(AF_INET6, cs, &v6) == 1)) {
+                return body;
+            }
+            if (nonIPErr) *nonIPErr = @"non-IP response body (possible captive portal)";
+            return @"";
+        };
+
+        __block NSString *rawObservedIp = @"";
+        __block NSString *rawErrStr = @"";
+        __block NSInteger rawStatusCode = 0;
 
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 6.0;
@@ -3415,37 +3443,58 @@ NSDictionary *MEAntiFraud(NSString *op, NSDictionary *a) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         NSURLSessionDataTask *task = [probeSession dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
             if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-                statusCode = ((NSHTTPURLResponse *)resp).statusCode;
+                rawStatusCode = ((NSHTTPURLResponse *)resp).statusCode;
             }
             if (err) {
-                errStr = err.localizedDescription ?: @"request failed";
+                rawErrStr = err.localizedDescription ?: @"request failed";
             } else if (data.length > 0) {
-                NSString *body = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
-                                  stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-                if (body.length > 0 && body.length < 128) observedIp = body;
+                NSString *nonIpNote = nil;
+                NSString *valid = validateIPBody(data, &nonIpNote);
+                if (valid.length > 0) {
+                    rawObservedIp = valid;
+                } else if (nonIpNote.length > 0) {
+                    rawErrStr = nonIpNote;
+                }
             }
             dispatch_semaphore_signal(sem);
         }];
         [task resume];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.5 * NSEC_PER_SEC)));
-        [probeSession finishTasksAndInvalidate];
+        BOOL done1 = (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.5 * NSEC_PER_SEC))) == 0);
+        NSString *observedIp = @"";
+        NSString *errStr = @"";
+        NSInteger statusCode = 0;
+        if (done1) {
+            observedIp = rawObservedIp ?: @"";
+            errStr = rawErrStr ?: @"";
+            statusCode = rawStatusCode;
+            [probeSession finishTasksAndInvalidate];
+        } else {
+            [task cancel];
+            [probeSession invalidateAndCancel];
+            errStr = @"probe timed out";
+        }
 
         // Also test sharedSession + HTTPS CONNECT TLS tunnel so we verify both plain HTTP and TLS pinning
-        __block NSString *sharedIp = @"";
+        __block NSString *rawSharedIp = @"";
         dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
         NSURLSessionDataTask *task2 = [[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, __unused NSURLResponse *resp, __unused NSError *err) {
             if (data.length > 0) {
-                NSString *body = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
-                                  stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-                if (body.length > 0 && body.length < 128) sharedIp = body;
+                NSString *valid = validateIPBody(data, NULL);
+                if (valid.length > 0) rawSharedIp = valid;
             }
             dispatch_semaphore_signal(sem2);
         }];
         [task2 resume];
-        dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.5 * NSEC_PER_SEC)));
+        BOOL done2 = (dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.5 * NSEC_PER_SEC))) == 0);
+        NSString *sharedIp = @"";
+        if (done2) {
+            sharedIp = rawSharedIp ?: @"";
+        } else {
+            [task2 cancel];
+        }
 
-        __block NSString *httpsIp = @"";
-        __block NSString *httpsErr = @"";
+        __block NSString *rawHttpsIp = @"";
+        __block NSString *rawHttpsErr = @"";
         NSURL *httpsURL = [NSURL URLWithString:@"https://api.ipify.org/?format=text"];
         NSURLSessionConfiguration *hCfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         hCfg.timeoutIntervalForRequest = 6.0;
@@ -3454,17 +3503,31 @@ NSDictionary *MEAntiFraud(NSString *op, NSDictionary *a) {
         dispatch_semaphore_t sem3 = dispatch_semaphore_create(0);
         NSURLSessionDataTask *task3 = [httpsSess dataTaskWithURL:httpsURL completionHandler:^(NSData *data, __unused NSURLResponse *resp, NSError *err) {
             if (err) {
-                httpsErr = err.localizedDescription ?: @"https failed";
+                rawHttpsErr = err.localizedDescription ?: @"https failed";
             } else if (data.length > 0) {
-                NSString *body = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
-                                  stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-                if (body.length > 0 && body.length < 128) httpsIp = body;
+                NSString *nonIpNote = nil;
+                NSString *valid = validateIPBody(data, &nonIpNote);
+                if (valid.length > 0) {
+                    rawHttpsIp = valid;
+                } else if (nonIpNote.length > 0) {
+                    rawHttpsErr = nonIpNote;
+                }
             }
             dispatch_semaphore_signal(sem3);
         }];
         [task3 resume];
-        dispatch_semaphore_wait(sem3, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.5 * NSEC_PER_SEC)));
-        [httpsSess finishTasksAndInvalidate];
+        BOOL done3 = (dispatch_semaphore_wait(sem3, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.5 * NSEC_PER_SEC))) == 0);
+        NSString *httpsIp = @"";
+        NSString *httpsErr = @"";
+        if (done3) {
+            httpsIp = rawHttpsIp ?: @"";
+            httpsErr = rawHttpsErr ?: @"";
+            [httpsSess finishTasksAndInvalidate];
+        } else {
+            [task3 cancel];
+            [httpsSess invalidateAndCancel];
+            httpsErr = @"https probe timed out";
+        }
 
         int mode = atomic_load(&g_af_egress_mode);
         double elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;

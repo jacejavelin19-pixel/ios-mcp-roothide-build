@@ -11,6 +11,7 @@
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
 #import <stdatomic.h>
+#include <math.h>
 #import <sys/stat.h>
 
 static void MCPTouchAppStoreAuthFlag(void) {
@@ -316,6 +317,10 @@ static NSDictionary *MCPTryAutoConfirmAppStorePromptOnce(NSString *explicitPassw
     payload[@"op"] = op ?: @"";
     payload[@"timeout"] = @(timeout > 0 ? timeout : 90.0);
 
+    if (!isfinite(timeout) || ![NSJSONSerialization isValidJSONObject:payload]) {
+        if (error) *error = @"Invalid AppStore request";
+        return nil;
+    }
     NSError *jsonErr = nil;
     NSData *reqData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
     if (!reqData || ![reqData writeToFile:reqFile atomically:YES]) {
@@ -388,11 +393,12 @@ static NSDictionary *MCPTryAutoConfirmAppStorePromptOnce(NSString *explicitPassw
             if (error) *error = runErr ?: (outStr.length ? outStr : @"mcp-appstore helper returned invalid JSON");
             return nil;
         }
-        if (exitCode != 0 || ![resp[@"ok"] boolValue]) {
+        if (exitCode != 0 || ![resp[@"ok"] respondsToSelector:@selector(boolValue)] ||
+            ![resp[@"ok"] boolValue] || ![resp[@"result"] isKindOfClass:NSDictionary.class]) {
             if (error) *error = [resp[@"error"] isKindOfClass:[NSString class]] ? resp[@"error"] : @"mcp-appstore operation failed";
             return nil;
         }
-        NSMutableDictionary *result = [([resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : @{}) mutableCopy];
+        NSMutableDictionary *result = [resp[@"result"] mutableCopy];
         [promptsLock lock];
         if (confirmedPrompts.count > 0) {
             result[@"auto_confirmed_prompts"] = [confirmedPrompts copy];

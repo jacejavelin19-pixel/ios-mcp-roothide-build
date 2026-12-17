@@ -716,15 +716,19 @@ NSDictionary *MEMediaBio(NSString *op, NSDictionary *a) {
             }
             dispatch_semaphore_signal(sem);
         });
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+        BOOL completed = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0;
+        BOOL delApp = completed ? deliveredAppDelegate : NO;
+        BOOL delUN = completed ? deliveredUNDelegate : NO;
+        NSUInteger resVal = completed ? fetchResult : 0;
 
         return @{
             @"action": @"forge_push",
             @"forged_payload": payload,
-            @"delivered_to_delegate": @(deliveredAppDelegate || deliveredUNDelegate),
-            @"delivered_to_app_delegate": @(deliveredAppDelegate),
-            @"delivered_to_un_delegate": @(deliveredUNDelegate),
-            @"fetch_result": @(fetchResult)
+            @"timed_out": @(!completed),
+            @"delivered_to_delegate": @(delApp || delUN),
+            @"delivered_to_app_delegate": @(delApp),
+            @"delivered_to_un_delegate": @(delUN),
+            @"fetch_result": @(resVal)
         };
     }
 

@@ -6,6 +6,10 @@
 #import <dispatch/dispatch.h>
 #import <errno.h>
 #import <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <limits.h>
+#include <stdlib.h>
 #import <netinet/in.h>
 #import <signal.h>
 #import <spawn.h>
@@ -25,7 +29,7 @@ extern char **environ;
 // posix_spawn dup2/close actions never clobber child stdout/stderr pipes.
 static BOOL MCPKeepFDAboveStdio(int *fd) {
     if (!fd || *fd < 0) return NO;
-    if (*fd >= 3) return YES;
+    if (*fd >= 3) return fcntl(*fd, F_SETFD, FD_CLOEXEC) == 0;
     int moved = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
     if (moved < 0) return NO;
     close(*fd);
@@ -33,11 +37,42 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
     return YES;
 }
 
-static BOOL MCPWriteAllSocket(int fd, const void *buf, size_t len) {
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+
+static BOOL MCPSocketReady(int fd, short events, NSTimeInterval deadline) {
+    struct pollfd p = { .fd = fd, .events = events };
+    for (;;) {
+        NSTimeInterval left = deadline - NSProcessInfo.processInfo.systemUptime;
+        if (left <= 0) return NO;
+        int ms = (int)ceil(MIN(left, 3600.0) * 1000.0);
+        int ready = poll(&p, 1, ms);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        return ready > 0 && (p.revents & events) != 0;
+    }
+}
+
+static BOOL MCPConnectLocalFD(int fd, const struct sockaddr *addr, socklen_t length) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK)) return NO;
+    NSTimeInterval end = NSProcessInfo.processInfo.systemUptime + 2.0;
+    if (connect(fd, addr, length)) {
+        if (errno != EINPROGRESS && errno != EINTR) return NO;
+        int status = 0;
+        socklen_t size = (socklen_t)sizeof(status);
+        if (!MCPSocketReady(fd, POLLOUT, end) ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &status, &size) || status) return NO;
+    }
+    return fcntl(fd, F_SETFL, flags) == 0;
+}
+
+static BOOL MCPWriteAllSocket(int fd, const void *buf, size_t len, NSTimeInterval deadline) {
     const uint8_t *p = (const uint8_t *)buf;
     while (len > 0) {
-        ssize_t n = write(fd, p, len);
-        if (n < 0 && errno == EINTR) continue;
+        if (!MCPSocketReady(fd, POLLOUT, deadline)) return NO;
+        ssize_t n = send(fd, p, len, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) return NO;
         p += (size_t)n;
         len -= (size_t)n;
@@ -45,35 +80,39 @@ static BOOL MCPWriteAllSocket(int fd, const void *buf, size_t len) {
     return YES;
 }
 
-static BOOL MCPReadExactSocket(int fd, void *buf, size_t len) {
+static BOOL MCPReadExactSocket(int fd, void *buf, size_t len, NSTimeInterval deadline) {
     uint8_t *p = (uint8_t *)buf;
     while (len > 0) {
-        ssize_t n = read(fd, p, len);
-        if (n < 0 && errno == EINTR) continue;
+        if (!MCPSocketReady(fd, POLLIN, deadline)) return NO;
+        ssize_t n = recv(fd, p, len, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) return NO;
         p += (size_t)n;
         len -= (size_t)n;
     }
     return YES;
+}
+
+static BOOL MCPPrepareLocalSocket(int *fd) {
+    int yes = 1;
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    return MCPKeepFDAboveStdio(fd) &&
+           fcntl(*fd, F_SETFD, FD_CLOEXEC) == 0 &&
+           setsockopt(*fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) == 0 &&
+           setsockopt(*fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0 &&
+           setsockopt(*fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
 }
 
 int MCPConnectHelperDaemon(void) {
     int tcpFD = socket(AF_INET, SOCK_STREAM, 0);
     if (tcpFD >= 0) {
-        fcntl(tcpFD, F_SETFD, FD_CLOEXEC);
-        int yes = 1;
-        setsockopt(tcpFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-        struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
-        setsockopt(tcpFD, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(tcpFD, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = htons(MCP_HELPERD_TCP_PORT);
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        if (connect(tcpFD, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-            MCPKeepFDAboveStdio(&tcpFD);
+        if (MCPPrepareLocalSocket(&tcpFD) &&
+            MCPConnectLocalFD(tcpFD, (struct sockaddr *)&addr, (socklen_t)sizeof(addr))) {
             return tcpFD;
         }
         close(tcpFD);
@@ -81,13 +120,6 @@ int MCPConnectHelperDaemon(void) {
 
     int unixFD = socket(AF_UNIX, SOCK_STREAM, 0);
     if (unixFD >= 0) {
-        fcntl(unixFD, F_SETFD, FD_CLOEXEC);
-        int yes = 1;
-        setsockopt(unixFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-        struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
-        setsockopt(unixFD, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(unixFD, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof(addr));
         addr.sun_family = AF_UNIX;
@@ -99,9 +131,9 @@ int MCPConnectHelperDaemon(void) {
         NSString *sockPathObj = @MCP_HELPERD_SOCK_REL;
 #endif
         const char *sockPath = sockPathObj.fileSystemRepresentation ?: MCP_HELPERD_SOCK_REL;
-        strlcpy(addr.sun_path, sockPath, sizeof(addr.sun_path));
-        if (connect(unixFD, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-            MCPKeepFDAboveStdio(&unixFD);
+        if (strlcpy(addr.sun_path, sockPath, sizeof(addr.sun_path)) < sizeof(addr.sun_path) &&
+            MCPPrepareLocalSocket(&unixFD) &&
+            MCPConnectLocalFD(unixFD, (struct sockaddr *)&addr, (socklen_t)sizeof(addr))) {
             return unixFD;
         }
         close(unixFD);
@@ -118,6 +150,10 @@ static BOOL MCPRunProcessViaHelperDaemon(NSString *launchPath,
                                          BOOL *truncatedOut,
                                          int *exitCode,
                                          NSString **errorMessage) {
+    if (!isfinite(timeout) || timeout > (double)(INT_MAX - 5)) {
+        if (errorMessage) *errorMessage = @"Invalid helper timeout";
+        return NO;
+    }
     NSTimeInterval effectiveTimeout = MAX(timeout, 1.0);
     NSMutableDictionary *req = [NSMutableDictionary dictionary];
     req[@"launch_path"] = launchPath ?: @"";
@@ -126,7 +162,8 @@ static BOOL MCPRunProcessViaHelperDaemon(NSString *launchPath,
         req[@"environment"] = environmentOverrides;
     }
     req[@"timeout"] = @(effectiveTimeout);
-    req[@"max_output_bytes"] = @(maxOutputBytes > 0 ? maxOutputBytes : (512 * 1024));
+    NSUInteger budget = maxOutputBytes ? maxOutputBytes : 512U * 1024U;
+    req[@"max_output_bytes"] = @(budget);
 
     NSData *reqData = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
     if (!reqData || reqData.length == 0 || reqData.length > 4 * 1024 * 1024) {
@@ -150,13 +187,17 @@ static BOOL MCPRunProcessViaHelperDaemon(NSString *launchPath,
         if (rcvSec < 5) rcvSec = 5;
         struct timeval rcvTv = {.tv_sec = rcvSec, .tv_usec = 0};
         struct timeval sndTv = {.tv_sec = 5, .tv_usec = 0};
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, sizeof(rcvTv));
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, sizeof(rcvTv)) ||
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv))) {
+            close(sock);
+            if (errorMessage) *errorMessage = @"Failed to set helper timeouts";
+            return NO;
+        }
 
-        CFAbsoluteTime sendStart = CFAbsoluteTimeGetCurrent();
         uint32_t netReqLen = htonl((uint32_t)reqData.length);
-        if (!MCPWriteAllSocket(sock, &netReqLen, sizeof(netReqLen)) ||
-            !MCPWriteAllSocket(sock, reqData.bytes, reqData.length)) {
+        NSTimeInterval writeBy = NSProcessInfo.processInfo.systemUptime + 5.0;
+        if (!MCPWriteAllSocket(sock, &netReqLen, sizeof(netReqLen), writeBy) ||
+            !MCPWriteAllSocket(sock, reqData.bytes, reqData.length, writeBy)) {
             close(sock);
             if (attempt == 0) {
                 usleep(250 * 1000);
@@ -167,14 +208,10 @@ static BOOL MCPRunProcessViaHelperDaemon(NSString *launchPath,
         }
 
         uint32_t netRespLen = 0;
-        if (!MCPReadExactSocket(sock, &netRespLen, sizeof(netRespLen))) {
+        NSTimeInterval readBy = NSProcessInfo.processInfo.systemUptime + (double)rcvSec;
+        if (!MCPReadExactSocket(sock, &netRespLen, sizeof(netRespLen), readBy)) {
             close(sock);
-            CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - sendStart;
-            if (attempt == 0 && elapsed < 2.5) {
-                usleep(250 * 1000);
-                continue;
-            }
-            if (errorMessage) *errorMessage = [NSString stringWithFormat:@"Command timed out after %.0fs", effectiveTimeout];
+            if (errorMessage) *errorMessage = @"No helperd response header; command outcome unknown";
             return NO;
         }
 
@@ -186,7 +223,7 @@ static BOOL MCPRunProcessViaHelperDaemon(NSString *launchPath,
         }
 
         respBytes = [NSMutableData dataWithLength:respLen];
-        if (!respBytes || !MCPReadExactSocket(sock, respBytes.mutableBytes, respLen)) {
+        if (!respBytes || !MCPReadExactSocket(sock, respBytes.mutableBytes, respLen, readBy)) {
             close(sock);
             if (errorMessage) *errorMessage = @"Failed to read response payload from mcp-helperd";
             return NO;
@@ -210,10 +247,22 @@ static BOOL MCPRunProcessViaHelperDaemon(NSString *launchPath,
 
     int code = [resp[@"exit_code"] respondsToSelector:@selector(intValue)] ? [resp[@"exit_code"] intValue] : -1;
     BOOL trunc = [resp[@"truncated"] respondsToSelector:@selector(boolValue)] && [resp[@"truncated"] boolValue];
-    NSString *b64 = [resp[@"output_base64"] isKindOfClass:[NSString class]] ? resp[@"output_base64"] : @"";
-    NSData *decoded = b64.length > 0 ? [[NSData alloc] initWithBase64EncodedString:b64 options:0] : [NSData data];
-
-    if (outputData) *outputData = decoded ?: [NSData data];
+    id value = resp[@"output_base64"];
+    if (value && ![value isKindOfClass:NSString.class]) {
+        if (errorMessage) *errorMessage = @"Invalid helper output field";
+        return NO;
+    }
+    NSString *b64 = value ?: @"";
+    NSData *decoded = b64.length ? [[NSData alloc] initWithBase64EncodedString:b64 options:0] : [NSData data];
+    if (!decoded) {
+        if (errorMessage) *errorMessage = @"Invalid helper output encoding";
+        return NO;
+    }
+    if (decoded.length > budget) {
+        decoded = [decoded subdataWithRange:NSMakeRange(0, budget)];
+        trunc = YES;
+    }
+    if (outputData) *outputData = decoded;
     if (truncatedOut) *truncatedOut = trunc;
     if (exitCode) *exitCode = code;
     return YES;
@@ -234,6 +283,10 @@ NSDictionary *MCPHelperDaemonSendControlRequest(NSDictionary *request,
         return nil;
     }
 
+    if (!isfinite(timeout) || timeout > (double)(INT_MAX - 2)) {
+        if (errorMessage) *errorMessage = @"Invalid control timeout";
+        return nil;
+    }
     NSTimeInterval effectiveTimeout = MAX(timeout, 2.0);
     int sock = MCPConnectHelperDaemon();
     for (int retry = 0; sock < 0 && retry < 10; retry++) {
@@ -246,19 +299,25 @@ NSDictionary *MCPHelperDaemonSendControlRequest(NSDictionary *request,
     }
 
     struct timeval tv = {.tv_sec = (int)ceil(effectiveTimeout) + 2, .tv_usec = 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) ||
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv))) {
+        close(sock);
+        if (errorMessage) *errorMessage = @"Failed to set control timeouts";
+        return nil;
+    }
 
     uint32_t netReqLen = htonl((uint32_t)reqData.length);
-    if (!MCPWriteAllSocket(sock, &netReqLen, sizeof(netReqLen)) ||
-        !MCPWriteAllSocket(sock, reqData.bytes, reqData.length)) {
+    NSTimeInterval writeBy = NSProcessInfo.processInfo.systemUptime + (double)tv.tv_sec;
+    if (!MCPWriteAllSocket(sock, &netReqLen, sizeof(netReqLen), writeBy) ||
+        !MCPWriteAllSocket(sock, reqData.bytes, reqData.length, writeBy)) {
         close(sock);
         if (errorMessage) *errorMessage = @"Failed to send control request to mcp-helperd";
         return nil;
     }
 
     uint32_t netRespLen = 0;
-    if (!MCPReadExactSocket(sock, &netRespLen, sizeof(netRespLen))) {
+    NSTimeInterval readBy = NSProcessInfo.processInfo.systemUptime + (double)tv.tv_sec;
+    if (!MCPReadExactSocket(sock, &netRespLen, sizeof(netRespLen), readBy)) {
         close(sock);
         if (errorMessage) *errorMessage = @"Timed out waiting for mcp-helperd control response";
         return nil;
@@ -272,7 +331,7 @@ NSDictionary *MCPHelperDaemonSendControlRequest(NSDictionary *request,
     }
 
     NSMutableData *respBytes = [NSMutableData dataWithLength:respLen];
-    if (!respBytes || !MCPReadExactSocket(sock, respBytes.mutableBytes, respLen)) {
+    if (!respBytes || !MCPReadExactSocket(sock, respBytes.mutableBytes, respLen, readBy)) {
         close(sock);
         if (errorMessage) *errorMessage = @"Failed to read control response from mcp-helperd";
         return nil;
@@ -314,15 +373,22 @@ static void MCPFreeCStringArray(char **array, NSUInteger count) {
     free(array);
 }
 
-static void MCPInitSpawnAttributes(posix_spawnattr_t *attr) {
-    posix_spawnattr_init(attr);
+static int MCPInitSpawnAttributes(posix_spawnattr_t *attr) {
+    int rc = posix_spawnattr_init(attr);
+    if (rc != 0) return rc;
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
     short flags = 0;
-    if (posix_spawnattr_getflags(attr, &flags) == 0) {
-        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-        posix_spawnattr_setflags(attr, flags);
-    }
+    rc = posix_spawnattr_getflags(attr, &flags);
+    if (!rc) rc = posix_spawnattr_setflags(attr, (short)(flags | POSIX_SPAWN_CLOEXEC_DEFAULT));
+    if (rc) posix_spawnattr_destroy(attr);
 #endif
+    return rc;
+}
+
+static pid_t MCPWaitChild(pid_t pid, int *status, int options) {
+    pid_t rc;
+    do { rc = waitpid(pid, status, options); } while (rc < 0 && errno == EINTR);
+    return rc;
 }
 
 BOOL MCPIsExecutableFile(NSString *path) {
@@ -344,7 +410,9 @@ BOOL MCPIsExecutableFile(NSString *path) {
 NSString *MCPResolvedJailbreakPath(NSString *path) {
     if (!path.length) return @"";
 
-    NSFileManager *fm = [NSFileManager defaultManager];
+#if defined(MCP_ROOTHIDE) || defined(MCP_ROOTLESS)
+    NSFileManager *fm = NSFileManager.defaultManager;
+#endif
 #ifdef MCP_ROOTHIDE
     if ([path rangeOfString:@"/.jbroot-"].location != NSNotFound) {
         return path;
@@ -355,7 +423,9 @@ NSString *MCPResolvedJailbreakPath(NSString *path) {
     }
     if (jbRootBase.length > 1) {
         NSString *privateJBRoot = [@"/private" stringByAppendingString:jbRootBase];
-        if ([path hasPrefix:jbRootBase] || [path hasPrefix:privateJBRoot]) {
+        if ([path isEqualToString:jbRootBase] || [path isEqualToString:privateJBRoot] ||
+            [path hasPrefix:[jbRootBase stringByAppendingString:@"/"]] ||
+            [path hasPrefix:[privateJBRoot stringByAppendingString:@"/"]]) {
             return path;
         }
     }
@@ -392,14 +462,16 @@ NSString *MCPResolvedJailbreakPath(NSString *path) {
 
     NSString *resolved = jbroot(path);
     if (resolved.length && [fm fileExistsAtPath:resolved]) return resolved;
-    if ([fm fileExistsAtPath:path]) return path;
+    if (!preferRealRootFS && [fm fileExistsAtPath:path]) return path;
     NSString *resolvedParent = [resolved stringByDeletingLastPathComponent];
     if (resolved.length && resolvedParent.length > 0 && [fm fileExistsAtPath:resolvedParent]) return resolved;
-    NSString *parent = [path stringByDeletingLastPathComponent];
-    if (parent.length > 0 && [fm fileExistsAtPath:parent]) return path;
+    if (!preferRealRootFS) {
+        NSString *parent = [path stringByDeletingLastPathComponent];
+        if (parent.length && [fm fileExistsAtPath:parent]) return path;
+    }
     return resolved.length ? resolved : path;
 #elif defined(MCP_ROOTLESS)
-    if ([path hasPrefix:@"/"] && ![path hasPrefix:@"/var/jb/"]) {
+    if ([path hasPrefix:@"/"] && ![path isEqualToString:@"/var/jb"] && ![path hasPrefix:@"/var/jb/"]) {
         NSString *candidate = [@"/var/jb" stringByAppendingString:path];
         if ([fm fileExistsAtPath:candidate]) return candidate;
     }
@@ -423,7 +495,7 @@ NSDictionary<NSString *, NSString *> *MCPJailbreakEnvironment(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableOrderedSet<NSString *> *pathEntries = [NSMutableOrderedSet orderedSet];
 
-    for (NSString *candidate in @[
+    for (NSString *candidate in [NSOrderedSet orderedSetWithArray:@[
         MCPResolvedJailbreakPath(@"/usr/bin"),
         MCPResolvedJailbreakPath(@"/bin"),
         MCPResolvedJailbreakPath(@"/usr/sbin"),
@@ -432,7 +504,7 @@ NSDictionary<NSString *, NSString *> *MCPJailbreakEnvironment(void) {
         @"/bin",
         @"/usr/sbin",
         @"/sbin"
-    ]) {
+    ]]) {
         BOOL isDir = NO;
         if (candidate.length && [fm fileExistsAtPath:candidate isDirectory:&isDir] && isDir) {
             [pathEntries addObject:candidate];
@@ -468,173 +540,15 @@ BOOL MCPRunProcess(NSString *launchPath,
     if (output) *output = @"";
     if (exitCode) *exitCode = -1;
     if (errorMessage) *errorMessage = nil;
-
-    if (!launchPath.length) {
-        if (errorMessage) *errorMessage = @"Empty launch path";
-        return NO;
+    NSData *data = nil;
+    BOOL truncated = NO;
+    if (!MCPRunProcessData(launchPath, arguments, environmentOverrides, timeout,
+                           maxOutputBytes, &data, &truncated, exitCode, errorMessage)) return NO;
+    if (output) {
+        NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!str) str = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"(binary output)";
+        *output = truncated ? [str stringByAppendingString:@"\n... (output truncated)"] : str;
     }
-
-    if (!MCPIsExecutableFile(launchPath)) {
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"Executable not found: %@", launchPath];
-        return NO;
-    }
-
-    int pipeFDs[2] = {-1, -1};
-    if (pipe(pipeFDs) != 0) {
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"pipe failed: %s", strerror(errno)];
-        return NO;
-    }
-    if (!MCPKeepFDAboveStdio(&pipeFDs[0]) || !MCPKeepFDAboveStdio(&pipeFDs[1])) {
-        if (pipeFDs[0] >= 0) close(pipeFDs[0]);
-        if (pipeFDs[1] >= 0) close(pipeFDs[1]);
-        if (errorMessage) *errorMessage = @"Failed to reserve process pipe descriptors above stdio";
-        return NO;
-    }
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[1]);
-
-    NSMutableArray<NSString *> *argvStrings = [NSMutableArray arrayWithObject:launchPath.lastPathComponent ?: launchPath];
-    if (arguments.count > 0) {
-        [argvStrings addObjectsFromArray:arguments];
-    }
-
-    char **argv = MCPCreateCStringArray(argvStrings);
-    if (!argv) {
-        close(pipeFDs[0]);
-        close(pipeFDs[1]);
-        posix_spawn_file_actions_destroy(&actions);
-        if (errorMessage) *errorMessage = @"Failed to allocate argv";
-        return NO;
-    }
-
-    char **envp = environ;
-    NSUInteger envCount = 0;
-    NSDictionary<NSString *, NSString *> *baseEnvironment = [[NSProcessInfo processInfo] environment] ?: @{};
-    NSMutableDictionary<NSString *, NSString *> *mergedEnvironment = nil;
-    if (environmentOverrides.count > 0) {
-        mergedEnvironment = [NSMutableDictionary dictionaryWithDictionary:baseEnvironment];
-        [mergedEnvironment addEntriesFromDictionary:environmentOverrides];
-
-        NSMutableArray<NSString *> *envStrings = [NSMutableArray arrayWithCapacity:mergedEnvironment.count];
-        [mergedEnvironment enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
-            [envStrings addObject:[NSString stringWithFormat:@"%@=%@", key, value ?: @""]];
-        }];
-        envCount = envStrings.count;
-        envp = MCPCreateCStringArray(envStrings);
-        if (!envp) {
-            MCPFreeCStringArray(argv, argvStrings.count);
-            close(pipeFDs[0]);
-            close(pipeFDs[1]);
-            posix_spawn_file_actions_destroy(&actions);
-            if (errorMessage) *errorMessage = @"Failed to allocate environment";
-            return NO;
-        }
-    }
-
-    pid_t pid = 0;
-    posix_spawnattr_t attr;
-    MCPInitSpawnAttributes(&attr);
-    int spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
-    posix_spawnattr_destroy(&attr);
-
-    MCPFreeCStringArray(argv, argvStrings.count);
-    if (environmentOverrides.count > 0) {
-        MCPFreeCStringArray(envp, envCount);
-    }
-    posix_spawn_file_actions_destroy(&actions);
-    close(pipeFDs[1]);
-
-    if (spawnStatus != 0) {
-        close(pipeFDs[0]);
-        if (spawnStatus == EPERM || spawnStatus == EACCES) {
-            NSData *proxiedData = nil;
-            BOOL proxiedTruncated = NO;
-            int proxiedExit = -1;
-            if (MCPRunProcessViaHelperDaemon(launchPath,
-                                             arguments,
-                                             environmentOverrides,
-                                             timeout,
-                                             maxOutputBytes,
-                                             &proxiedData,
-                                             &proxiedTruncated,
-                                             &proxiedExit,
-                                             errorMessage)) {
-                NSString *decoded = [[NSString alloc] initWithData:proxiedData encoding:NSUTF8StringEncoding];
-                if (!decoded) {
-                    decoded = [[NSString alloc] initWithData:proxiedData encoding:NSISOLatin1StringEncoding] ?: @"(binary output)";
-                }
-                if (proxiedTruncated) {
-                    decoded = [decoded stringByAppendingString:@"\n... (output truncated)"];
-                }
-                if (output) *output = decoded ?: @"";
-                if (exitCode) *exitCode = proxiedExit;
-                return YES;
-            }
-            return NO;
-        }
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"posix_spawn failed for %@: %s", launchPath, strerror(spawnStatus)];
-        return NO;
-    }
-
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSMutableData *captured = [NSMutableData data];
-    __block NSString *capturedOutput = @"";
-    __block int localExitCode = -1;
-    __block BOOL truncated = NO;
-    int readFD = pipeFDs[0];
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        char buffer[4096];
-        ssize_t bytesRead = 0;
-
-        while ((bytesRead = read(readFD, buffer, sizeof(buffer))) > 0) {
-            NSUInteger remaining = maxOutputBytes > captured.length ? (maxOutputBytes - captured.length) : 0;
-            if (remaining > 0) {
-                NSUInteger chunk = (NSUInteger)MIN((NSUInteger)bytesRead, remaining);
-                [captured appendBytes:buffer length:chunk];
-            }
-            if (captured.length >= maxOutputBytes) {
-                truncated = YES;
-            }
-        }
-
-        close(readFD);
-
-        int status = 0;
-        if (waitpid(pid, &status, 0) > 0) {
-            if (WIFEXITED(status)) {
-                localExitCode = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                localExitCode = 128 + WTERMSIG(status);
-            }
-        }
-
-        capturedOutput = [[NSString alloc] initWithData:captured encoding:NSUTF8StringEncoding];
-        if (!capturedOutput) {
-            capturedOutput = [[NSString alloc] initWithData:captured encoding:NSISOLatin1StringEncoding] ?: @"(binary output)";
-        }
-        if (truncated) {
-            capturedOutput = [capturedOutput stringByAppendingString:@"\n... (output truncated)"];
-        }
-
-        dispatch_semaphore_signal(sem);
-    });
-
-    long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(timeout, 0.1) * NSEC_PER_SEC)));
-    if (waitResult != 0) {
-        kill(pid, SIGKILL);
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"Command timed out after %.0fs", timeout];
-        return NO;
-    }
-
-    if (output) *output = capturedOutput ?: @"";
-    if (exitCode) *exitCode = localExitCode;
     return YES;
 }
 
@@ -651,6 +565,10 @@ BOOL MCPRunProcessData(NSString *launchPath,
     if (truncatedOut) *truncatedOut = NO;
     if (exitCode) *exitCode = -1;
     if (errorMessage) *errorMessage = nil;
+    if (!isfinite(timeout) || timeout > (double)(INT_MAX - 5)) {
+        if (errorMessage) *errorMessage = @"Invalid process timeout";
+        return NO;
+    }
 
     if (!launchPath.length) {
         if (errorMessage) *errorMessage = @"Empty launch path";
@@ -674,13 +592,28 @@ BOOL MCPRunProcessData(NSString *launchPath,
         return NO;
     }
 
+    int flags = fcntl(pipeFDs[0], F_GETFL);
+    if (flags < 0 || fcntl(pipeFDs[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(pipeFDs[0]);
+        close(pipeFDs[1]);
+        if (errorMessage) *errorMessage = @"Cannot configure process pipe";
+        return NO;
+    }
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[1]);
+    int rc = posix_spawn_file_actions_init(&actions);
+    BOOL initialized = (rc == 0);
+    if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
+    if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDERR_FILENO);
+    if (!rc) rc = posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
+    if (!rc) rc = posix_spawn_file_actions_addclose(&actions, pipeFDs[1]);
+    if (rc) {
+        if (initialized) posix_spawn_file_actions_destroy(&actions);
+        close(pipeFDs[0]);
+        close(pipeFDs[1]);
+        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"spawn actions: %s", strerror(rc)];
+        return NO;
+    }
 
     NSMutableArray<NSString *> *argvStrings = [NSMutableArray arrayWithObject:launchPath.lastPathComponent ?: launchPath];
     if (arguments.count > 0) {
@@ -722,9 +655,12 @@ BOOL MCPRunProcessData(NSString *launchPath,
 
     pid_t pid = 0;
     posix_spawnattr_t attr;
-    MCPInitSpawnAttributes(&attr);
-    int spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
-    posix_spawnattr_destroy(&attr);
+    int spawnStatus = MCPInitSpawnAttributes(&attr);
+    BOOL attrReady = (spawnStatus == 0);
+    if (attrReady) {
+        spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
+        posix_spawnattr_destroy(&attr);
+    }
 
     MCPFreeCStringArray(argv, argvStrings.count);
     if (environmentOverrides.count > 0) {
@@ -735,7 +671,7 @@ BOOL MCPRunProcessData(NSString *launchPath,
 
     if (spawnStatus != 0) {
         close(pipeFDs[0]);
-        if (spawnStatus == EPERM || spawnStatus == EACCES) {
+        if (attrReady && (spawnStatus == EPERM || spawnStatus == EACCES)) {
             return MCPRunProcessViaHelperDaemon(launchPath,
                                                 arguments,
                                                 environmentOverrides,
@@ -750,47 +686,65 @@ BOOL MCPRunProcessData(NSString *launchPath,
         return NO;
     }
 
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSMutableData *captured = [NSMutableData data];
-    __block int localExitCode = -1;
-    __block BOOL truncated = NO;
-    int readFD = pipeFDs[0];
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        char buffer[4096];
-        ssize_t bytesRead = 0;
-
-        while ((bytesRead = read(readFD, buffer, sizeof(buffer))) > 0) {
-            NSUInteger remaining = maxOutputBytes > captured.length ? (maxOutputBytes - captured.length) : 0;
-            if (remaining > 0) {
-                NSUInteger chunk = (NSUInteger)MIN((NSUInteger)bytesRead, remaining);
-                [captured appendBytes:buffer length:chunk];
+    NSMutableData *captured = [NSMutableData data];
+    BOOL truncated = NO, reaped = NO, eof = NO;
+    int status = 0, localExitCode = -1;
+    int fd = pipeFDs[0];
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    NSTimeInterval deadline = clock.systemUptime + MAX(timeout, 0.1);
+    NSString *failure = nil;
+    while (!reaped || !eof) {
+        if (!reaped) {
+            pid_t done = MCPWaitChild(pid, &status, WNOHANG);
+            if (done < 0) {
+                close(fd);
+                if (errorMessage) *errorMessage = @"Cannot wait for process";
+                return NO;
             }
-            if (captured.length >= maxOutputBytes) {
-                truncated = YES;
+            reaped = (done == pid);
+        }
+        if (reaped && eof) break;
+        NSTimeInterval left = deadline - clock.systemUptime;
+        if (left <= 0) {
+            failure = [NSString stringWithFormat:@"Command timed out after %.0fs", timeout];
+            break;
+        }
+        struct pollfd pfd = { .fd = eof ? -1 : fd, .events = POLLIN };
+        int ms = (int)ceil(MIN(left, eof ? 0.010 : 0.100) * 1000.0);
+        int ready = poll(&pfd, 1, ms);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0 || (pfd.revents & POLLNVAL)) {
+            failure = @"Process pipe poll failed";
+            break;
+        }
+        char buf[16384];
+        ssize_t got = read(fd, buf, sizeof(buf));
+        if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (got < 0) {
+            failure = @"Process pipe read failed";
+            break;
+        }
+        if (!got) { eof = YES; continue; }
+        NSUInteger keep = MIN((NSUInteger)got, maxOutputBytes - captured.length);
+        if (keep) [captured appendBytes:buf length:keep];
+        if (keep < (NSUInteger)got) truncated = YES;
+    }
+    close(fd);
+    if (failure) {
+        if (!reaped) {
+            (void)kill(pid, SIGKILL);
+            if (MCPWaitChild(pid, &status, WNOHANG) == 0) {
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                    int finalStatus = 0;
+                    (void)MCPWaitChild(pid, &finalStatus, 0);
+                });
             }
         }
-
-        close(readFD);
-
-        int status = 0;
-        if (waitpid(pid, &status, 0) > 0) {
-            if (WIFEXITED(status)) {
-                localExitCode = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                localExitCode = 128 + WTERMSIG(status);
-            }
-        }
-
-        dispatch_semaphore_signal(sem);
-    });
-
-    long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(timeout, 0.1) * NSEC_PER_SEC)));
-    if (waitResult != 0) {
-        kill(pid, SIGKILL);
-        if (errorMessage) *errorMessage = [NSString stringWithFormat:@"Command timed out after %.0fs", timeout];
+        if (errorMessage) *errorMessage = failure;
         return NO;
     }
+    if (WIFEXITED(status)) localExitCode = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) localExitCode = 128 + WTERMSIG(status);
 
     if (outputData) *outputData = [captured copy];
     if (truncatedOut) *truncatedOut = truncated;

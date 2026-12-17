@@ -7,6 +7,7 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #import <stdlib.h>
+#include <stdint.h>
 #import <string.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -58,7 +59,7 @@ static BOOL MCPCollectMachOSlices(const uint8_t *bytes,
                                   NSString **error) {
     if (outCount) *outCount = 0;
     if (outIsFat) *outIsFat = NO;
-    if (!bytes || totalLength < sizeof(struct mach_header_64)) {
+    if (!bytes || !outSlices || !maxSlices || totalLength < sizeof(struct mach_header_64)) {
         if (error) *error = @"File is too small to be a 64-bit Mach-O binary";
         return NO;
     }
@@ -66,7 +67,7 @@ static BOOL MCPCollectMachOSlices(const uint8_t *bytes,
     uint32_t magic = *(const uint32_t *)bytes;
     if (magic == MH_MAGIC_64) {
         const struct mach_header_64 *hdr = (const struct mach_header_64 *)bytes;
-        if (sizeof(struct mach_header_64) + (size_t)hdr->sizeofcmds > totalLength) {
+        if (hdr->sizeofcmds > totalLength - sizeof(*hdr)) {
             if (error) *error = @"Corrupt Mach-O header: load commands exceed file size";
             return NO;
         }
@@ -117,7 +118,8 @@ static BOOL MCPCollectMachOSlices(const uint8_t *bytes,
                 cpu = (cpu_type_t)OSSwapBigToHostInt32((uint32_t)fa64->cputype);
                 sub = (cpu_subtype_t)OSSwapBigToHostInt32((uint32_t)fa64->cpusubtype);
             }
-            if (off > totalLength || sz < sizeof(struct mach_header_64) || off + sz > totalLength) {
+            if (off > totalLength || sz < sizeof(struct mach_header_64) ||
+                sz > totalLength - off || off % _Alignof(struct mach_header_64) != 0) {
                 if (error) *error = @"Fat slice exceeds file bounds";
                 return NO;
             }
@@ -126,7 +128,7 @@ static BOOL MCPCollectMachOSlices(const uint8_t *bytes,
                 // Skip non-64-bit legacy slices if ever encountered
                 continue;
             }
-            if (sizeof(struct mach_header_64) + (size_t)shdr->sizeofcmds > sz) {
+            if (shdr->sizeofcmds > sz - sizeof(*shdr)) {
                 if (error) *error = @"Fat slice load commands exceed slice bounds";
                 return NO;
             }
@@ -208,6 +210,12 @@ static BOOL MCPWriteFreshVnodeFile(NSString *targetPath,
     return YES;
 }
 
+static uint32_t MCPReadSignatureWord(const uint8_t *p) {
+    uint32_t word;
+    memcpy(&word, p, sizeof(word));
+    return OSSwapBigToHostInt32(word);
+}
+
 static NSString *MCPExtractEntitlementsXMLFromSlice(const uint8_t *sliceBytes, size_t sliceSize) {
     const struct mach_header_64 *hdr = (const struct mach_header_64 *)sliceBytes;
     const uint8_t *cmdPtr = sliceBytes + sizeof(struct mach_header_64);
@@ -215,9 +223,9 @@ static NSString *MCPExtractEntitlementsXMLFromSlice(const uint8_t *sliceBytes, s
     if ((size_t)(cmdEnd - sliceBytes) > sliceSize) return nil;
 
     uint32_t csOff = 0, csSize = 0;
-    for (uint32_t i = 0; i < hdr->ncmds && cmdPtr + sizeof(struct load_command) <= cmdEnd; i++) {
+    for (uint32_t i = 0; i < hdr->ncmds && (size_t)(cmdEnd - cmdPtr) >= sizeof(struct load_command); i++) {
         const struct load_command *lc = (const struct load_command *)cmdPtr;
-        if (lc->cmdsize < sizeof(struct load_command) || cmdPtr + lc->cmdsize > cmdEnd) break;
+        if (lc->cmdsize < sizeof(struct load_command) || (lc->cmdsize & 7U) != 0 || lc->cmdsize > (size_t)(cmdEnd - cmdPtr)) break;
         if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
             const struct linkedit_data_command *cs = (const struct linkedit_data_command *)cmdPtr;
             csOff = cs->dataoff;
@@ -229,22 +237,22 @@ static NSString *MCPExtractEntitlementsXMLFromSlice(const uint8_t *sliceBytes, s
     if (!csOff || csSize < 12 || (uint64_t)csOff + (uint64_t)csSize > sliceSize) return nil;
 
     const uint8_t *csBase = sliceBytes + csOff;
-    uint32_t sbMagic = OSSwapBigToHostInt32(*(const uint32_t *)(csBase + 0));
-    uint32_t sbLength = OSSwapBigToHostInt32(*(const uint32_t *)(csBase + 4));
-    uint32_t sbCount = OSSwapBigToHostInt32(*(const uint32_t *)(csBase + 8));
+    uint32_t sbMagic = MCPReadSignatureWord(csBase + 0);
+    uint32_t sbLength = MCPReadSignatureWord(csBase + 4);
+    uint32_t sbCount = MCPReadSignatureWord(csBase + 8);
     if (sbMagic != MCP_CSMAGIC_EMBEDDED_SIGNATURE) return nil;
-    if (sbLength > csSize) sbLength = csSize;
+    if (sbLength < 12 || sbLength > csSize) return nil;
     if (12ULL + (uint64_t)sbCount * 8ULL > sbLength) return nil;
 
     for (uint32_t i = 0; i < sbCount; i++) {
         const uint8_t *idxPtr = csBase + 12 + (size_t)i * 8;
-        uint32_t slotType = OSSwapBigToHostInt32(*(const uint32_t *)(idxPtr + 0));
-        uint32_t blobOffset = OSSwapBigToHostInt32(*(const uint32_t *)(idxPtr + 4));
-        if (blobOffset + 8 > sbLength) continue;
+        uint32_t slotType = MCPReadSignatureWord(idxPtr + 0);
+        uint32_t blobOffset = MCPReadSignatureWord(idxPtr + 4);
+        if (blobOffset > sbLength || sbLength - blobOffset < 8) continue;
         const uint8_t *blob = csBase + blobOffset;
-        uint32_t blobMagic = OSSwapBigToHostInt32(*(const uint32_t *)(blob + 0));
-        uint32_t blobLen = OSSwapBigToHostInt32(*(const uint32_t *)(blob + 4));
-        if (blobLen < 8 || (uint64_t)blobOffset + (uint64_t)blobLen > sbLength) continue;
+        uint32_t blobMagic = MCPReadSignatureWord(blob + 0);
+        uint32_t blobLen = MCPReadSignatureWord(blob + 4);
+        if (blobLen < 8 || blobLen > sbLength - blobOffset) continue;
         if (slotType == MCP_CSSLOT_ENTITLEMENTS || blobMagic == MCP_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
             if (blobMagic == MCP_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
                 NSData *xmlData = [NSData dataWithBytes:blob + 8 length:blobLen - 8];
@@ -263,9 +271,9 @@ static uint64_t MCPComputeFirstContentOffsetInSlice(const uint8_t *sliceBytes, s
 
     const uint8_t *cmdPtr = sliceBytes + sizeof(struct mach_header_64);
     const uint8_t *cmdEnd = cmdPtr + hdr->sizeofcmds;
-    for (uint32_t i = 0; i < hdr->ncmds && cmdPtr + sizeof(struct load_command) <= cmdEnd; i++) {
+    for (uint32_t i = 0; i < hdr->ncmds && (size_t)(cmdEnd - cmdPtr) >= sizeof(struct load_command); i++) {
         const struct load_command *lc = (const struct load_command *)cmdPtr;
-        if (lc->cmdsize < sizeof(struct load_command) || cmdPtr + lc->cmdsize > cmdEnd) break;
+        if (lc->cmdsize < sizeof(struct load_command) || (lc->cmdsize & 7U) != 0 || lc->cmdsize > (size_t)(cmdEnd - cmdPtr)) break;
 
         if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)cmdPtr;
@@ -304,6 +312,8 @@ static uint64_t MCPComputeFirstContentOffsetInSlice(const uint8_t *sliceBytes, s
     return minOff;
 }
 
+static NSDictionary *MCPDecodeEntitlementsXML(NSString *chosenXML, NSString *chosenArch);
+
 NSDictionary *MCPExtractEntitlementsFromMachO(NSString *path, NSString **error) {
     if (error) *error = nil;
     NSError *readErr = nil;
@@ -335,6 +345,10 @@ NSDictionary *MCPExtractEntitlementsFromMachO(NSString *path, NSString **error) 
         }
     }
 
+    return MCPDecodeEntitlementsXML(chosenXML, chosenArch);
+}
+
+static NSDictionary *MCPDecodeEntitlementsXML(NSString *chosenXML, NSString *chosenArch) {
     if (!chosenXML.length) {
         return @{
             @"entitlements": @{},
@@ -377,6 +391,8 @@ NSDictionary *MCPInspectMachOAtPath(NSString *path, NSString **error) {
 
     NSMutableArray<NSDictionary *> *sliceReports = [NSMutableArray arrayWithCapacity:sliceCount];
     NSMutableArray<NSString *> *archNames = [NSMutableArray arrayWithCapacity:sliceCount];
+    NSString *chosenXML = nil;
+    NSString *chosenArch = nil;
 
     for (size_t s = 0; s < sliceCount; s++) {
         const uint8_t *sb = (const uint8_t *)data.bytes + slices[s].offset;
@@ -399,9 +415,9 @@ NSDictionary *MCPInspectMachOAtPath(NSString *path, NSString **error) {
 
         const uint8_t *cmdPtr = sb + sizeof(struct mach_header_64);
         const uint8_t *cmdEnd = cmdPtr + hdr->sizeofcmds;
-        for (uint32_t i = 0; i < hdr->ncmds && cmdPtr + sizeof(struct load_command) <= cmdEnd; i++) {
+        for (uint32_t i = 0; i < hdr->ncmds && (size_t)(cmdEnd - cmdPtr) >= sizeof(struct load_command); i++) {
             const struct load_command *lc = (const struct load_command *)cmdPtr;
-            if (lc->cmdsize < sizeof(struct load_command) || cmdPtr + lc->cmdsize > cmdEnd) break;
+            if (lc->cmdsize < sizeof(struct load_command) || (lc->cmdsize & 7U) != 0 || lc->cmdsize > (size_t)(cmdEnd - cmdPtr)) break;
 
             if ((lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
                  lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LAZY_LOAD_DYLIB ||
@@ -413,7 +429,7 @@ NSDictionary *MCPInspectMachOAtPath(NSString *path, NSString **error) {
                     size_t maxLen = lc->cmdsize - strOff;
                     const char *rawName = (const char *)(cmdPtr + strOff);
                     size_t actualLen = strnlen(rawName, maxLen);
-                    NSString *str = [[NSString alloc] initWithBytes:rawName length:actualLen encoding:NSUTF8StringEncoding];
+                    NSString *str = actualLen == maxLen ? nil : [[NSString alloc] initWithBytes:rawName length:actualLen encoding:NSUTF8StringEncoding];
                     if (str.length) {
                         if (lc->cmd == LC_ID_DYLIB) installName = str;
                         else [dylibs addObject:str];
@@ -426,7 +442,7 @@ NSDictionary *MCPInspectMachOAtPath(NSString *path, NSString **error) {
                     size_t maxLen = lc->cmdsize - strOff;
                     const char *rawPath = (const char *)(cmdPtr + strOff);
                     size_t actualLen = strnlen(rawPath, maxLen);
-                    NSString *str = [[NSString alloc] initWithBytes:rawPath length:actualLen encoding:NSUTF8StringEncoding];
+                    NSString *str = actualLen == maxLen ? nil : [[NSString alloc] initWithBytes:rawPath length:actualLen encoding:NSUTF8StringEncoding];
                     if (str.length) [rpaths addObject:str];
                 }
             } else if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
@@ -444,6 +460,10 @@ NSDictionary *MCPInspectMachOAtPath(NSString *path, NSString **error) {
             } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
                 const struct linkedit_data_command *cs = (const struct linkedit_data_command *)cmdPtr;
                 NSString *entXML = MCPExtractEntitlementsXMLFromSlice(sb, sSize);
+                if (entXML.length && (!chosenXML || [arch isEqualToString:@"arm64e"])) {
+                    chosenXML = entXML;
+                    chosenArch = arch;
+                }
                 csInfo = @{
                     @"dataoff": @(cs->dataoff),
                     @"datasize": @(cs->datasize),
@@ -503,7 +523,7 @@ NSDictionary *MCPInspectMachOAtPath(NSString *path, NSString **error) {
         [sliceReports addObject:sliceDict];
     }
 
-    NSDictionary *entResult = MCPExtractEntitlementsFromMachO(path, nil);
+    NSDictionary *entResult = MCPDecodeEntitlementsXML(chosenXML, chosenArch);
     return @{
         @"path": path,
         @"file_size": @(data.length),
@@ -787,7 +807,7 @@ static uint64_t MCPReadULEB128(const uint8_t **p, const uint8_t *end, BOOL *ok) 
     while (*p < end) {
         uint8_t byte = **p;
         (*p)++;
-        if (bit >= 64) {
+        if (bit >= 64 || (bit == 63 && (byte & 0xfeU) != 0)) {
             if (ok) *ok = NO;
             return 0;
         }
@@ -802,19 +822,30 @@ static uint64_t MCPReadULEB128(const uint8_t **p, const uint8_t *end, BOOL *ok) 
     return 0;
 }
 
+typedef struct {
+    const uint8_t *ancestors[257];
+    uint64_t remaining;
+    NSUInteger initialCount;
+} MCPTrieWalk;
+
 static void MCPWalkExportTrie(const uint8_t *trieStart,
                               const uint8_t *trieEnd,
                               const uint8_t *node,
                               NSString *prefix,
                               uint32_t depth,
+                              MCPTrieWalk *walk,
                               NSMutableArray<NSDictionary *> *outExports) {
-    if (!node || node < trieStart || node >= trieEnd || depth > 256 || outExports.count >= 65536) {
+    if (!node || node < trieStart || node >= trieEnd || depth > 256 ||
+        !walk->remaining || outExports.count - walk->initialCount >= 65536) {
         return;
     }
+    --walk->remaining;
+    for (uint32_t j = 0; j < depth; ++j) if (walk->ancestors[j] == node) return;
+    walk->ancestors[depth] = node;
     const uint8_t *p = node;
     BOOL ok = NO;
     uint64_t termSize = MCPReadULEB128(&p, trieEnd, &ok);
-    if (!ok || p + termSize > trieEnd) return;
+    if (!ok || termSize > (uint64_t)(trieEnd - p)) return;
 
     if (termSize != 0 && prefix.length > 0) {
         const uint8_t *tp = p;
@@ -842,20 +873,25 @@ static void MCPWalkExportTrie(const uint8_t *trieStart,
     uint8_t childCount = *p++;
     for (uint8_t i = 0; i < childCount; i++) {
         const uint8_t *edgeStart = p;
-        while (p < trieEnd && *p != 0) p++;
-        if (p >= trieEnd) return;
+        while (p < trieEnd && walk->remaining && *p != 0) {
+            ++p;
+            --walk->remaining;
+        }
+        if (p >= trieEnd || !walk->remaining) return;
         NSString *edge = [[NSString alloc] initWithBytes:edgeStart
                                                   length:(NSUInteger)(p - edgeStart)
                                                 encoding:NSUTF8StringEncoding];
         p++; // skip NUL
         uint64_t childOff = MCPReadULEB128(&p, trieEnd, &ok);
-        if (!ok || childOff >= (uint64_t)(trieEnd - trieStart)) continue;
+        if (!ok) return;
+        if (childOff >= (uint64_t)(trieEnd - trieStart)) continue;
         if (edge) {
             MCPWalkExportTrie(trieStart,
                               trieEnd,
                               trieStart + childOff,
                               [prefix stringByAppendingString:edge],
                               depth + 1,
+                              walk,
                               outExports);
         }
     }
@@ -868,19 +904,38 @@ typedef struct {
     uint64_t filesize;
 } MCPSegMap;
 
+static uint64_t MCPWord64(const void *p) {
+    uint64_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static uint32_t MCPWord32(const void *p) {
+    uint32_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static int32_t MCPSignedWord32(const void *p) {
+    int32_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
 static BOOL MCPVMAddrToSliceOffset(uint64_t vmaddr,
                                    const MCPSegMap *segs,
                                    size_t segCount,
                                    size_t sliceSize,
-                                   uint64_t *outOff) {
-    for (size_t i = 0; i < segCount; i++) {
-        if (vmaddr >= segs[i].vmaddr && vmaddr < segs[i].vmaddr + segs[i].filesize) {
-            uint64_t off = segs[i].fileoff + (vmaddr - segs[i].vmaddr);
-            if (off < sliceSize) {
-                if (outOff) *outOff = off;
-                return YES;
-            }
-        }
+                                   size_t width, uint64_t *outOff, size_t *available) {
+    for (size_t i = 0; i < segCount; ++i) {
+        if (vmaddr < segs[i].vmaddr || segs[i].fileoff > sliceSize) continue;
+        uint64_t delta = vmaddr - segs[i].vmaddr;
+        uint64_t span = MIN(segs[i].filesize, segs[i].vmsize);
+        span = MIN(span, (uint64_t)sliceSize - segs[i].fileoff);
+        if (delta >= span || width > span - delta) continue;
+        if (outOff) *outOff = segs[i].fileoff + delta;
+        if (available) *available = (size_t)(span - delta);
+        return YES;
     }
     return NO;
 }
@@ -903,7 +958,7 @@ static uint64_t MCPDecodeOnDiskPointer(uint64_t raw,
     }
     // DYLD_CHAINED_PTR_64_OFFSET / ARM64E_USERLAND / ARM64E_USERLAND24: 36-bit target offset
     uint64_t off36 = raw & 0x0000000FFFFFFFFFULL;
-    if (off36 > 0 && textVMAddr + off36 < maxVMAddr) {
+    if (off36 > 0 && maxVMAddr > textVMAddr && off36 < maxVMAddr - textVMAddr) {
         return textVMAddr + off36;
     }
     // DYLD_CHAINED_PTR_64 / ARM64E unauthenticated vmaddr rebase: 43-bit target vmaddr
@@ -920,8 +975,8 @@ static NSString *MCPReadCStringAtVMAddr(uint64_t vmaddr,
                                         const MCPSegMap *segs,
                                         size_t segCount) {
     uint64_t off = 0;
-    if (!MCPVMAddrToSliceOffset(vmaddr, segs, segCount, sSize, &off)) return nil;
-    size_t maxLen = sSize - (size_t)off;
+    size_t maxLen = 0;
+    if (!MCPVMAddrToSliceOffset(vmaddr, segs, segCount, sSize, 1, &off, &maxLen)) return nil;
     if (maxLen > 512) maxLen = 512;
     size_t len = strnlen((const char *)(sb + off), maxLen);
     if (len == 0 || len == maxLen) return nil;
@@ -940,8 +995,7 @@ static void MCPExtractObjCMethodsFromClassRO(uint64_t roVMAddr,
                                              size_t segCount,
                                              NSMutableArray<NSDictionary *> *outSymbols) {
     uint64_t roOff = 0;
-    if (!roVMAddr || !MCPVMAddrToSliceOffset(roVMAddr, segs, segCount, sSize, &roOff)) return;
-    if (roOff + 48 > sSize) return;
+    if (!roVMAddr || !MCPVMAddrToSliceOffset(roVMAddr, segs, segCount, sSize, 40, &roOff, NULL)) return;
 
     // 64-bit class_ro_t layout:
     // +0  uint32_t flags
@@ -951,8 +1005,8 @@ static void MCPExtractObjCMethodsFromClassRO(uint64_t roVMAddr,
     // +16 uint64_t ivarLayout (or union)
     // +24 uint64_t name
     // +32 uint64_t baseMethodList
-    uint64_t rawNamePtr = *(const uint64_t *)(sb + roOff + 24);
-    uint64_t rawMethodsPtr = *(const uint64_t *)(sb + roOff + 32);
+    uint64_t rawNamePtr = MCPWord64(sb + roOff + 24);
+    uint64_t rawMethodsPtr = MCPWord64(sb + roOff + 32);
 
     uint64_t nameVM = MCPDecodeOnDiskPointer(rawNamePtr, isArm64e, textVMAddr, maxVMAddr);
     NSString *clsName = nameVM ? MCPReadCStringAtVMAddr(nameVM, sb, sSize, segs, segCount) : nil;
@@ -961,16 +1015,18 @@ static void MCPExtractObjCMethodsFromClassRO(uint64_t roVMAddr,
 
     uint64_t methodsVM = MCPDecodeOnDiskPointer(rawMethodsPtr, isArm64e, textVMAddr, maxVMAddr);
     uint64_t methodsOff = 0;
-    if (!methodsVM || !MCPVMAddrToSliceOffset(methodsVM, segs, segCount, sSize, &methodsOff)) return;
-    if (methodsOff + 8 > sSize) return;
+    size_t methodBytes = 0;
+    if (!methodsVM || !MCPVMAddrToSliceOffset(methodsVM, segs, segCount, sSize, 8, &methodsOff, &methodBytes)) return;
 
-    uint32_t entsizeAndFlags = *(const uint32_t *)(sb + methodsOff + 0);
-    uint32_t count = *(const uint32_t *)(sb + methodsOff + 4);
+    uint32_t entsizeAndFlags = MCPWord32(sb + methodsOff + 0);
+    uint32_t count = MCPWord32(sb + methodsOff + 4);
     if (count == 0 || count > 8192) return;
 
     BOOL isRelative = (entsizeAndFlags & 0x80000000U) != 0;
     uint32_t entsize = entsizeAndFlags & 0x0000FFFCU;
     if (entsize == 0) entsize = isRelative ? 12 : 24;
+    if (entsize < (isRelative ? 12U : 24U) || count > (methodBytes - 8) / entsize ||
+        methodsVM > UINT64_MAX - 8 - (uint64_t)count * entsize) return;
 
     NSString *prefixSign = isMeta ? @"+" : @"-";
     uint64_t cursorOff = methodsOff + 8;
@@ -982,26 +1038,27 @@ static void MCPExtractObjCMethodsFromClassRO(uint64_t roVMAddr,
         uint64_t impVM = 0;
 
         if (isRelative && entsize >= 12) {
-            int32_t nameRel = *(const int32_t *)(sb + cursorOff + 0);
-            int32_t impRel = *(const int32_t *)(sb + cursorOff + 8);
-            uint64_t selRefVM = (uint64_t)((int64_t)cursorVM + (int64_t)nameRel);
-            impVM = (uint64_t)((int64_t)(cursorVM + 8) + (int64_t)impRel);
+            int32_t nameRel = MCPSignedWord32(sb + cursorOff + 0);
+            int32_t impRel = MCPSignedWord32(sb + cursorOff + 8);
+            uint64_t selRefVM = 0;
+            if (__builtin_add_overflow(cursorVM, nameRel, &selRefVM)) selRefVM = 0;
+            if (__builtin_add_overflow(cursorVM + 8, impRel, &impVM)) impVM = 0;
 
             // In relative method lists, nameRel points either directly to a C-string or to a __objc_selrefs pointer.
             uint64_t selRefOff = 0;
-            if (MCPVMAddrToSliceOffset(selRefVM, segs, segCount, sSize, &selRefOff) && selRefOff + 8 <= sSize) {
-                uint64_t maybePtr = *(const uint64_t *)(sb + selRefOff);
+            if (selRefVM && MCPVMAddrToSliceOffset(selRefVM, segs, segCount, sSize, 8, &selRefOff, NULL)) {
+                uint64_t maybePtr = MCPWord64(sb + selRefOff);
                 uint64_t decodedSelVM = MCPDecodeOnDiskPointer(maybePtr, isArm64e, textVMAddr, maxVMAddr);
                 if (decodedSelVM) {
                     selName = MCPReadCStringAtVMAddr(decodedSelVM, sb, sSize, segs, segCount);
                 }
-                if (!selName.length) {
-                    selName = MCPReadCStringAtVMAddr(selRefVM, sb, sSize, segs, segCount);
-                }
+            }
+            if (!selName.length && selRefVM) {
+                selName = MCPReadCStringAtVMAddr(selRefVM, sb, sSize, segs, segCount);
             }
         } else if (!isRelative && entsize >= 24) {
-            uint64_t rawSel = *(const uint64_t *)(sb + cursorOff + 0);
-            uint64_t rawImp = *(const uint64_t *)(sb + cursorOff + 16);
+            uint64_t rawSel = MCPWord64(sb + cursorOff + 0);
+            uint64_t rawImp = MCPWord64(sb + cursorOff + 16);
             uint64_t selVM = MCPDecodeOnDiskPointer(rawSel, isArm64e, textVMAddr, maxVMAddr);
             impVM = MCPDecodeOnDiskPointer(rawImp, isArm64e, textVMAddr, maxVMAddr);
             if (selVM) selName = MCPReadCStringAtVMAddr(selVM, sb, sSize, segs, segCount);
@@ -1074,13 +1131,13 @@ NSDictionary<NSNumber *, NSDictionary *> *MCPSymbolicateOffsetsInMachO(
 
     const uint8_t *cmdPtr = sb + sizeof(struct mach_header_64);
     const uint8_t *cmdEnd = cmdPtr + hdr->sizeofcmds;
-    for (uint32_t i = 0; i < hdr->ncmds && cmdPtr + sizeof(struct load_command) <= cmdEnd; i++) {
+    for (uint32_t i = 0; i < hdr->ncmds && (size_t)(cmdEnd - cmdPtr) >= sizeof(struct load_command); i++) {
         const struct load_command *lc = (const struct load_command *)cmdPtr;
-        if (lc->cmdsize < sizeof(struct load_command) || cmdPtr + lc->cmdsize > cmdEnd) break;
+        if (lc->cmdsize < sizeof(struct load_command) || (lc->cmdsize & 7U) != 0 || lc->cmdsize > (size_t)(cmdEnd - cmdPtr)) break;
 
         if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)cmdPtr;
-            if (strncmp(seg->segname, "__PAGEZERO", 16) != 0) {
+            if (strncmp(seg->segname, "__PAGEZERO", 16) != 0 && seg->vmsize <= UINT64_MAX - seg->vmaddr) {
                 if (segCount < 32) {
                     segs[segCount++] = (MCPSegMap){
                         .vmaddr = seg->vmaddr,
@@ -1135,6 +1192,7 @@ NSDictionary<NSNumber *, NSDictionary *> *MCPSymbolicateOffsetsInMachO(
 
     // 1. LC_SYMTAB
     if (symoff > 0 && nsyms > 0 && stroff > 0 && strsize > 0 &&
+        symoff % _Alignof(struct nlist_64) == 0 &&
         (uint64_t)symoff + (uint64_t)nsyms * sizeof(struct nlist_64) <= sSize &&
         (uint64_t)stroff + (uint64_t)strsize <= sSize) {
         const struct nlist_64 *syms = (const struct nlist_64 *)(sb + symoff);
@@ -1148,7 +1206,7 @@ NSDictionary<NSNumber *, NSDictionary *> *MCPSymbolicateOffsetsInMachO(
             const char *rawName = strtab + strx;
             size_t maxL = strsize - strx;
             size_t len = strnlen(rawName, maxL);
-            if (len == 0) continue;
+            if (len == 0 || len == maxL) continue;
             if (rawName[0] == '_' && len > 1) {
                 rawName++;
                 len--;
@@ -1166,37 +1224,38 @@ NSDictionary<NSNumber *, NSDictionary *> *MCPSymbolicateOffsetsInMachO(
     // 2. LC_DYLD_EXPORTS_TRIE
     if (exportOff > 0 && exportSize > 0 && (uint64_t)exportOff + (uint64_t)exportSize <= sSize) {
         const uint8_t *trieStart = sb + exportOff;
-        MCPWalkExportTrie(trieStart, trieStart + exportSize, trieStart, @"", 0, rawSymbols);
+        MCPTrieWalk walk = { .remaining = 4ULL * exportSize + 1ULL, .initialCount = rawSymbols.count };
+        MCPWalkExportTrie(trieStart, trieStart + exportSize, trieStart, @"", 0, &walk, rawSymbols);
     }
 
     // 3. Objective-C __objc_classlist method addresses
-    if (classlistOff > 0 && classlistSize >= 8 && classlistOff + classlistSize <= sSize) {
+    if (classlistOff > 0 && classlistSize >= 8 && classlistOff <= sSize &&
+        classlistSize <= sSize - classlistOff && classlistOff % _Alignof(uint64_t) == 0) {
         size_t nClasses = (size_t)(classlistSize / 8);
         if (nClasses > 16384) nClasses = 16384;
         const uint64_t *clsPtrs = (const uint64_t *)(sb + classlistOff);
         for (size_t c = 0; c < nClasses; c++) {
             uint64_t clsVM = MCPDecodeOnDiskPointer(clsPtrs[c], isArm64e, textVMAddr, maxVMAddr);
             uint64_t clsOff = 0;
-            if (!clsVM || !MCPVMAddrToSliceOffset(clsVM, segs, segCount, sSize, &clsOff)) continue;
-            if (clsOff + 40 > sSize) continue;
+            if (!clsVM || !MCPVMAddrToSliceOffset(clsVM, segs, segCount, sSize, 40, &clsOff, NULL)) continue;
 
             // objc_class: +0 isa, +8 superclass, +16 cache (16B), +32 bits/ro
-            uint64_t rawIsa = *(const uint64_t *)(sb + clsOff + 0);
-            uint64_t rawData = *(const uint64_t *)(sb + clsOff + 32);
+            uint64_t rawIsa = MCPWord64(sb + clsOff + 0);
+            uint64_t rawData = MCPWord64(sb + clsOff + 32);
             uint64_t roVM = MCPDecodeOnDiskPointer(rawData, isArm64e, textVMAddr, maxVMAddr) & ~7ULL;
             NSString *clsName = nil;
             if (roVM) {
                 uint64_t roOff = 0;
-                if (MCPVMAddrToSliceOffset(roVM, segs, segCount, sSize, &roOff) && roOff + 32 <= sSize) {
-                    uint64_t nameVM = MCPDecodeOnDiskPointer(*(const uint64_t *)(sb + roOff + 24), isArm64e, textVMAddr, maxVMAddr);
+                if (MCPVMAddrToSliceOffset(roVM, segs, segCount, sSize, 32, &roOff, NULL)) {
+                    uint64_t nameVM = MCPDecodeOnDiskPointer(MCPWord64(sb + roOff + 24), isArm64e, textVMAddr, maxVMAddr);
                     if (nameVM) clsName = MCPReadCStringAtVMAddr(nameVM, sb, sSize, segs, segCount);
                 }
                 MCPExtractObjCMethodsFromClassRO(roVM, clsName, NO, isArm64e, textVMAddr, maxVMAddr, sb, sSize, segs, segCount, rawSymbols);
             }
             uint64_t metaVM = MCPDecodeOnDiskPointer(rawIsa, isArm64e, textVMAddr, maxVMAddr);
             uint64_t metaOff = 0;
-            if (metaVM && MCPVMAddrToSliceOffset(metaVM, segs, segCount, sSize, &metaOff) && metaOff + 40 <= sSize) {
-                uint64_t metaRawData = *(const uint64_t *)(sb + metaOff + 32);
+            if (metaVM && MCPVMAddrToSliceOffset(metaVM, segs, segCount, sSize, 40, &metaOff, NULL)) {
+                uint64_t metaRawData = MCPWord64(sb + metaOff + 32);
                 uint64_t metaROVM = MCPDecodeOnDiskPointer(metaRawData, isArm64e, textVMAddr, maxVMAddr) & ~7ULL;
                 if (metaROVM) {
                     MCPExtractObjCMethodsFromClassRO(metaROVM, clsName, YES, isArm64e, textVMAddr, maxVMAddr, sb, sSize, segs, segCount, rawSymbols);
@@ -1225,7 +1284,8 @@ NSDictionary<NSNumber *, NSDictionary *> *MCPSymbolicateOffsetsInMachO(
         while (p < end) {
             BOOL ok = NO;
             uint64_t delta = MCPReadULEB128(&p, end, &ok);
-            if (!ok || delta == 0) break;
+            if (!ok || delta == 0 || delta > UINT64_MAX - addr ||
+                addr + delta > UINT64_MAX - textVMAddr) break;
             addr += delta;
             [funcStarts addObject:@(addr)];
         }
@@ -1304,22 +1364,11 @@ NSDictionary<NSNumber *, NSDictionary *> *MCPSymbolicateOffsetsInMachO(
                 entry[@"nearest_named_offset"] = @(targetOff - bestSymOff);
             }
             resolved[queryNum] = entry;
-        } else if (bestSym && (targetOff - bestSymOff) <= 0x10000) {
-            uint64_t delta = targetOff - bestSymOff;
-            resolved[queryNum] = @{
-                @"symbol": bestSym[@"name"],
-                @"symbol_offset": @(delta),
-                @"formatted": [NSString stringWithFormat:@"%@ + %llu", bestSym[@"name"], (unsigned long long)delta],
-                @"source": bestSym[@"source"],
-                @"exact_function": @NO,
-                @"arch": sliceArch
-            };
         }
     }
 
     return resolved;
 }
-
 #pragma mark - Seeded Frida/Gum Binary Scrubber
 
 static uint64_t MCPXorshift64Star(uint64_t *state) {

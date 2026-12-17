@@ -424,26 +424,42 @@ static NSDictionary *METTNetRequest(NSDictionary *args) {
         dispatch_semaphore_signal(sem);
     }];
     [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeoutSec + 2.0) * NSEC_PER_SEC)));
+    BOOL completed = (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeoutSec + 2.0) * NSEC_PER_SEC))) == 0);
+    if (!completed) {
+        [task cancel];
+        return @{
+            @"ok": @NO,
+            @"timed_out": @YES,
+            @"transport": @"NSURLSession_in_process",
+            @"status_code": @0,
+            @"url": fullUrl,
+            @"headers": @{},
+            @"data": [NSNull null],
+            @"error": @"Request timed out"
+        };
+    }
 
-    NSInteger statusCode = [respMeta isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)respMeta).statusCode : 0;
-    NSDictionary *respHeaders = [respMeta isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)respMeta).allHeaderFields : @{};
+    NSData *finalData = respData;
+    NSURLResponse *finalMeta = respMeta;
+    NSError *finalErr = respErr;
+    NSInteger statusCode = [finalMeta isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)finalMeta).statusCode : 0;
+    NSDictionary *respHeaders = [finalMeta isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)finalMeta).allHeaderFields : @{};
     id parsedBody = nil;
-    if (respData.length > 0) {
-        parsedBody = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+    if (finalData.length > 0) {
+        parsedBody = [NSJSONSerialization JSONObjectWithData:finalData options:0 error:nil];
         if (!parsedBody) {
-            parsedBody = [[NSString alloc] initWithData:respData encoding:NSUTF8StringEncoding] ?: [respData base64EncodedStringWithOptions:0];
+            parsedBody = [[NSString alloc] initWithData:finalData encoding:NSUTF8StringEncoding] ?: [finalData base64EncodedStringWithOptions:0];
         }
     }
 
     return @{
-        @"ok": @(respErr == nil && statusCode >= 200 && statusCode < 400),
+        @"ok": @(finalErr == nil && statusCode >= 200 && statusCode < 400),
         @"transport": @"NSURLSession_in_process",
         @"status_code": @(statusCode),
         @"url": fullUrl,
         @"headers": respHeaders ?: @{},
         @"data": parsedBody ?: [NSNull null],
-        @"error": respErr ? (respErr.localizedDescription ?: @"Request failed") : [NSNull null]
+        @"error": finalErr ? (finalErr.localizedDescription ?: @"Request failed") : [NSNull null]
     };
 }
 
@@ -555,6 +571,7 @@ static NSDictionary *MEPhotos(NSDictionary *args) {
     }
 
     if ([action isEqualToString:@"status"] || [action isEqualToString:@"ensure"]) {
+        BOOL timedOut = NO;
         if (authStatus == 0 && [phLibCls respondsToSelector:@selector(requestAuthorization:)]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block NSInteger newStatus = authStatus;
@@ -563,11 +580,15 @@ static NSDictionary *MEPhotos(NSDictionary *args) {
                 dispatch_semaphore_signal(sem);
             };
             ((void (*)(id, SEL, id))objc_msgSend)(phLibCls, @selector(requestAuthorization:), handler);
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-            authStatus = newStatus;
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) == 0) {
+                authStatus = newStatus;
+            } else {
+                timedOut = YES;
+            }
         }
         return @{
-            @"ok": @YES,
+            @"ok": @(!timedOut),
+            @"timed_out": @(timedOut),
             @"authorization_status": @(authStatus),
             @"authorized": @(authStatus == 3 || authStatus == 4)
         };
@@ -591,8 +612,11 @@ static NSDictionary *MEPhotos(NSDictionary *args) {
             NSData *raw = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
             if (!raw) return @{@"ok": @NO, @"error": @"Invalid base64 payload"};
             NSString *ext = [mediaType isEqualToString:@"video"] ? @"mp4" : @"jpg";
-            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"mcp_import_%lld.%@", (long long)([[NSDate date] timeIntervalSince1970] * 1000), ext]];
-            [raw writeToFile:tmpPath atomically:YES];
+            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"mcp_import_%@.%@", [NSUUID UUID].UUIDString, ext]];
+            NSError *writeErr = nil;
+            if (![raw writeToFile:tmpPath options:NSDataWritingAtomic error:&writeErr]) {
+                return @{@"ok": @NO, @"error": writeErr.localizedDescription ?: @"Failed to write temporary media file"};
+            }
             tempURL = [NSURL fileURLWithPath:tmpPath];
             cleanupTemp = YES;
         } else {
@@ -602,37 +626,42 @@ static NSDictionary *MEPhotos(NSDictionary *args) {
         __block NSString *localId = nil;
         NSError *changeErr = nil;
         SEL perfSel = NSSelectorFromString(@"performChangesAndWait:error:");
-        if ([sharedLib respondsToSelector:perfSel]) {
-            void (^changeBlock)(void) = ^{
-                id req = nil;
-                if ([mediaType isEqualToString:@"video"]) {
-                    SEL vidSel = NSSelectorFromString(@"creationRequestForAssetFromVideoAtFileURL:");
-                    if ([phChangeReqCls respondsToSelector:vidSel]) {
-                        req = ((id (*)(id, SEL, id))objc_msgSend)(phChangeReqCls, vidSel, tempURL);
+        @try {
+            if ([sharedLib respondsToSelector:perfSel]) {
+                void (^changeBlock)(void) = ^{
+                    id req = nil;
+                    if ([mediaType isEqualToString:@"video"]) {
+                        SEL vidSel = NSSelectorFromString(@"creationRequestForAssetFromVideoAtFileURL:");
+                        if ([phChangeReqCls respondsToSelector:vidSel]) {
+                            req = ((id (*)(id, SEL, id))objc_msgSend)(phChangeReqCls, vidSel, tempURL);
+                        }
+                    } else {
+                        SEL imgSel = NSSelectorFromString(@"creationRequestForAssetFromImageAtFileURL:");
+                        if ([phChangeReqCls respondsToSelector:imgSel]) {
+                            req = ((id (*)(id, SEL, id))objc_msgSend)(phChangeReqCls, imgSel, tempURL);
+                        }
                     }
-                } else {
-                    SEL imgSel = NSSelectorFromString(@"creationRequestForAssetFromImageAtFileURL:");
-                    if ([phChangeReqCls respondsToSelector:imgSel]) {
-                        req = ((id (*)(id, SEL, id))objc_msgSend)(phChangeReqCls, imgSel, tempURL);
+                    if (!req && phCreationReqCls && [phCreationReqCls respondsToSelector:NSSelectorFromString(@"creationRequestForAsset")]) {
+                        req = ((id (*)(id, SEL))objc_msgSend)(phCreationReqCls, NSSelectorFromString(@"creationRequestForAsset"));
                     }
-                }
-                if (!req && phCreationReqCls && [phCreationReqCls respondsToSelector:NSSelectorFromString(@"creationRequestForAsset")]) {
-                    req = ((id (*)(id, SEL))objc_msgSend)(phCreationReqCls, NSSelectorFromString(@"creationRequestForAsset"));
-                }
-                if (req && [req respondsToSelector:NSSelectorFromString(@"placeholderForCreatedAsset")]) {
-                    id ph = ((id (*)(id, SEL))objc_msgSend)(req, NSSelectorFromString(@"placeholderForCreatedAsset"));
-                    if (ph && [ph respondsToSelector:NSSelectorFromString(@"localIdentifier")]) {
-                        localId = ((id (*)(id, SEL))objc_msgSend)(ph, NSSelectorFromString(@"localIdentifier"));
+                    if (req && [req respondsToSelector:NSSelectorFromString(@"placeholderForCreatedAsset")]) {
+                        id ph = ((id (*)(id, SEL))objc_msgSend)(req, NSSelectorFromString(@"placeholderForCreatedAsset"));
+                        if (ph && [ph respondsToSelector:NSSelectorFromString(@"localIdentifier")]) {
+                            localId = ((id (*)(id, SEL))objc_msgSend)(ph, NSSelectorFromString(@"localIdentifier"));
+                        }
                     }
-                }
-            };
-            BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(sharedLib, perfSel, changeBlock, &changeErr);
-            if (cleanupTemp && tempURL.path) [[NSFileManager defaultManager] removeItemAtPath:tempURL.path error:nil];
-            return @{
-                @"ok": @(ok && changeErr == nil),
-                @"local_identifier": localId ?: [NSNull null],
-                @"error": changeErr ? (changeErr.localizedDescription ?: @"Import failed") : [NSNull null]
-            };
+                };
+                BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(sharedLib, perfSel, changeBlock, &changeErr);
+                return @{
+                    @"ok": @(ok && changeErr == nil),
+                    @"local_identifier": localId ?: [NSNull null],
+                    @"error": changeErr ? (changeErr.localizedDescription ?: @"Import failed") : [NSNull null]
+                };
+            }
+        } @finally {
+            if (cleanupTemp && tempURL.path) {
+                [[NSFileManager defaultManager] removeItemAtPath:tempURL.path error:nil];
+            }
         }
     }
 
@@ -662,15 +691,63 @@ static NSDictionary *MEPhotos(NSDictionary *args) {
 
     if ([action isEqualToString:@"clear"]) {
         SEL fetchSel = NSSelectorFromString(@"fetchAssetsWithOptions:");
+        SEL fetchIdsSel = NSSelectorFromString(@"fetchAssetsWithLocalIdentifiers:options:");
         SEL delSel = NSSelectorFromString(@"deleteAssets:");
         SEL perfSel = NSSelectorFromString(@"performChangesAndWait:error:");
         if ([phAssetCls respondsToSelector:fetchSel] && [phChangeReqCls respondsToSelector:delSel] && [sharedLib respondsToSelector:perfSel]) {
-            id fetchRes = ((id (*)(id, SEL, id))objc_msgSend)(phAssetCls, fetchSel, nil);
-            NSUInteger total = [fetchRes respondsToSelector:@selector(count)] ? [fetchRes count] : 0;
+            id rawIds = args[@"ids"] ?: args[@"identifiers"] ?: args[@"local_identifiers"];
+            id targetAssets = nil;
+            NSUInteger total = 0;
+
+            if (rawIds != nil && rawIds != [NSNull null]) {
+                if (![rawIds isKindOfClass:[NSArray class]]) {
+                    return @{@"ok": @NO, @"deleted": @0, @"error": @"ids must be an array of local identifiers"};
+                }
+                NSMutableArray<NSString *> *idList = [NSMutableArray array];
+                for (id entry in (NSArray *)rawIds) {
+                    if ([entry isKindOfClass:[NSString class]] && [(NSString *)entry length] > 0) {
+                        [idList addObject:(NSString *)entry];
+                    }
+                }
+                if (idList.count == 0) {
+                    return @{@"ok": @NO, @"deleted": @0, @"error": @"Refusing to clear all photos when an empty ids list was provided"};
+                }
+                if ([phAssetCls respondsToSelector:fetchIdsSel]) {
+                    targetAssets = ((id (*)(id, SEL, id, id))objc_msgSend)(phAssetCls, fetchIdsSel, idList, nil);
+                    total = [targetAssets respondsToSelector:@selector(count)] ? [targetAssets count] : 0;
+                } else {
+                    NSSet<NSString *> *wanted = [NSSet setWithArray:idList];
+                    id allRes = ((id (*)(id, SEL, id))objc_msgSend)(phAssetCls, fetchSel, nil);
+                    NSUInteger allCount = [allRes respondsToSelector:@selector(count)] ? [allRes count] : 0;
+                    NSMutableArray *filtered = [NSMutableArray array];
+                    for (NSUInteger i = 0; i < allCount; i++) {
+                        id asset = [allRes objectAtIndex:i];
+                        NSString *lid = [asset respondsToSelector:NSSelectorFromString(@"localIdentifier")] ? ((id (*)(id, SEL))objc_msgSend)(asset, NSSelectorFromString(@"localIdentifier")) : nil;
+                        if (lid && [wanted containsObject:lid]) [filtered addObject:asset];
+                    }
+                    targetAssets = filtered;
+                    total = filtered.count;
+                }
+            } else {
+                targetAssets = ((id (*)(id, SEL, id))objc_msgSend)(phAssetCls, fetchSel, nil);
+                total = [targetAssets respondsToSelector:@selector(count)] ? [targetAssets count] : 0;
+            }
+
+            NSInteger limit = args[@"limit"] ? [args[@"limit"] integerValue] : 0;
+            if (limit > 0 && total > (NSUInteger)limit) {
+                NSMutableArray *sliced = [NSMutableArray arrayWithCapacity:(NSUInteger)limit];
+                NSUInteger start = total - (NSUInteger)limit;
+                for (NSUInteger i = start; i < total; i++) {
+                    [sliced addObject:[targetAssets objectAtIndex:i]];
+                }
+                targetAssets = sliced;
+                total = sliced.count;
+            }
+
             if (total == 0) return @{@"ok": @YES, @"deleted": @0};
             NSError *delErr = nil;
             void (^delBlock)(void) = ^{
-                ((void (*)(id, SEL, id))objc_msgSend)(phChangeReqCls, delSel, fetchRes);
+                ((void (*)(id, SEL, id))objc_msgSend)(phChangeReqCls, delSel, targetAssets);
             };
             BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(sharedLib, perfSel, delBlock, &delErr);
             return @{

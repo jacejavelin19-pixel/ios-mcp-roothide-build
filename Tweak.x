@@ -4,6 +4,7 @@
 #import "SystemCapabilitiesManager.h"
 #import "MCPLogger.h"
 #import "IOSMCPPreferences.h"
+#include <stdatomic.h>
 
 #define IOS_MCP_LOG(fmt, ...) do { \
     if ([MCPLogger isDebugLoggingEnabled]) { \
@@ -105,11 +106,11 @@ static void ios_mcp_handle_control_notification(CFNotificationCenterRef center,
 
     if (CFEqual(name, IOS_MCP_DARWIN_NOTIFICATION_WAN_RELOAD) ||
         CFEqual(name, CFSTR("com.apple.system.config.network_change"))) {
-        static uint64_t sDebounceGen = 0;
-        uint64_t gen = __sync_add_and_fetch(&sDebounceGen, 1);
+        static _Atomic uint64_t sDebounceGen = 0;
+        uint64_t gen = atomic_fetch_add(&sDebounceGen, 1) + 1;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
                        ios_mcp_control_queue(), ^{
-            if (gen != sDebounceGen) return;
+            if (gen != atomic_load(&sDebounceGen)) return;
             ios_mcp_autostart_if_needed(@"network_or_wan_change");
             [[MCPServer sharedInstance] handleNetworkOrWanConfigurationChange];
             [[SystemCapabilitiesManager sharedInstance] handleNetworkChangeForTunnels];
@@ -176,23 +177,20 @@ static void ios_mcp_register_lifecycle_notifications(void) {
         return;
     }
 
-    static BOOL registered = NO;
-    if (registered) {
-        return;
-    }
-    registered = YES;
-
-    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    [center addObserverForName:UIApplicationDidFinishLaunchingNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(__unused NSNotification *notification) {
-        dispatch_async(ios_mcp_control_queue(), ^{
-            IOS_MCP_LOG(@"UIApplicationDidFinishLaunchingNotification observed");
-            ios_mcp_autostart_if_needed(@"UIApplicationDidFinishLaunching-immediate");
-            ios_mcp_schedule_bootstrap_autostart(@"UIApplicationDidFinishLaunching");
-        });
-    }];
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidFinishLaunchingNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *notification) {
+            dispatch_async(ios_mcp_control_queue(), ^{
+                IOS_MCP_LOG(@"UIApplicationDidFinishLaunchingNotification observed");
+                ios_mcp_autostart_if_needed(@"UIApplicationDidFinishLaunching-immediate");
+                ios_mcp_schedule_bootstrap_autostart(@"UIApplicationDidFinishLaunching");
+            });
+        }];
+    });
 }
 
 static void ios_mcp_register_control_notifications(void) {

@@ -18,7 +18,9 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -26,6 +28,8 @@
 #include <unistd.h>
 #include <math.h>
 #include <signal.h>
+#include <stdint.h>
+#include <string.h>
 #include <sys/sysctl.h>
 #include <net/if_dl.h>
 #import "PersonaManager.h"
@@ -689,13 +693,13 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
     if (!bundlePath.length) return nil;
 
     NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]] ?: @{};
-    NSMutableArray<NSString *> *schemes = [NSMutableArray array];
+    NSMutableOrderedSet<NSString *> *schemes = [NSMutableOrderedSet orderedSet];
     NSArray *urlTypes = [infoPlist[@"CFBundleURLTypes"] isKindOfClass:NSArray.class] ? infoPlist[@"CFBundleURLTypes"] : @[];
     for (NSDictionary *t in urlTypes) {
         if (![t isKindOfClass:NSDictionary.class]) continue;
         NSArray *sArr = [t[@"CFBundleURLSchemes"] isKindOfClass:NSArray.class] ? t[@"CFBundleURLSchemes"] : @[];
         for (NSString *s in sArr) {
-            if ([s isKindOfClass:NSString.class] && ![schemes containsObject:s]) {
+            if ([s isKindOfClass:NSString.class]) {
                 [schemes addObject:s];
             }
         }
@@ -711,7 +715,7 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
     return @{
         @"bundle_id": bundleId,
         @"action": @"enumerate_deeplinks",
-        @"url_schemes": schemes,
+        @"url_schemes": schemes.array,
         @"universal_link_domains": associatedDomains,
         @"user_activity_types": activityTypes
     };
@@ -921,10 +925,21 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
         }
     }
 
+    double (^number)(id) = ^double(id value) {
+        if ([value isKindOfClass:NSNumber.class]) return [value doubleValue];
+        if (![value isKindOfClass:NSString.class]) return NAN;
+        NSScanner *scanner = [NSScanner scannerWithString:value];
+        double parsed = 0;
+        return [scanner scanDouble:&parsed] && scanner.isAtEnd ? parsed : NAN;
+    };
     if ([action isEqualToString:@"tap"] || [action isEqualToString:@"human_tap"]) {
-        CGFloat x = [args[@"x"] ?: args[@"start_x"] ?: args[@"fromX"] doubleValue];
-        CGFloat y = [args[@"y"] ?: args[@"start_y"] ?: args[@"fromY"] doubleValue];
-        CGFloat jitter = args[@"jitter_radius"] ? [args[@"jitter_radius"] doubleValue] : 2.5;
+        CGFloat x = number(args[@"x"] ?: args[@"start_x"] ?: args[@"fromX"]);
+        CGFloat y = number(args[@"y"] ?: args[@"start_y"] ?: args[@"fromY"]);
+        CGFloat jitter = number(args[@"jitter_radius"] ?: @2.5);
+        if (!isfinite(x) || !isfinite(y) || !isfinite(jitter) || jitter < 0) {
+            if (error) *error = @"Invalid tap geometry";
+            return nil;
+        }
         __block BOOL ok = NO;
         __block NSString *tapErr = nil;
         __block NSDictionary *telemetry = nil;
@@ -937,7 +952,10 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
             telemetry = tel;
             dispatch_semaphore_signal(sem);
         }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC)) != 0) {
+            if (error) *error = @"Tap completion timed out";
+            return nil;
+        }
         if (!ok) {
             if (error) *error = tapErr ?: @"Human tap failed";
             return nil;
@@ -946,15 +964,22 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
     }
 
     if ([action isEqualToString:@"swipe"] || [action isEqualToString:@"human_swipe"]) {
-        CGFloat fromX = [args[@"start_x"] ?: args[@"fromX"] ?: args[@"x"] doubleValue];
-        CGFloat fromY = [args[@"start_y"] ?: args[@"fromY"] ?: args[@"y"] doubleValue];
-        CGFloat toX = [args[@"end_x"] ?: args[@"toX"] doubleValue];
-        CGFloat toY = [args[@"end_y"] ?: args[@"toY"] doubleValue];
-        NSTimeInterval rawDur = args[@"duration"] ? [args[@"duration"] doubleValue] : 0.35;
+        CGFloat fromX = number(args[@"start_x"] ?: args[@"fromX"] ?: args[@"x"]);
+        CGFloat fromY = number(args[@"start_y"] ?: args[@"fromY"] ?: args[@"y"]);
+        CGFloat toX = number(args[@"end_x"] ?: args[@"toX"]);
+        CGFloat toY = number(args[@"end_y"] ?: args[@"toY"]);
+        NSTimeInterval rawDur = number(args[@"duration"] ?: @0.35);
+        double requested = number(args[@"steps"] ?: @28);
+        if (!isfinite(fromX) || !isfinite(fromY) || !isfinite(toX) || !isfinite(toY) ||
+            !isfinite(rawDur) || rawDur > 15000.0 || !isfinite(requested) ||
+            requested < 1 || requested > 4096 || requested != floor(requested)) {
+            if (error) *error = @"Invalid swipe geometry, duration or steps";
+            return nil;
+        }
         // Convert seconds (<= 10.0) to milliseconds expected by humanSwipeFromPoint:toPoint:duration:steps:
         NSTimeInterval durMs = (rawDur > 0.0 && rawDur <= 10.0) ? (rawDur * 1000.0) : rawDur;
         if (durMs <= 0.0) durMs = 350.0;
-        NSInteger steps = args[@"steps"] ? [args[@"steps"] integerValue] : 28;
+        NSInteger steps = (NSInteger)requested;
         __block BOOL ok = NO;
         __block NSString *swErr = nil;
         __block NSDictionary *telemetry = nil;
@@ -969,7 +994,10 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
             telemetry = tel;
             dispatch_semaphore_signal(sem);
         }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15 * (int64_t)NSEC_PER_SEC)) != 0) {
+            if (error) *error = @"Swipe completion timed out";
+            return nil;
+        }
         if (!ok) {
             if (error) *error = swErr ?: @"Human swipe failed";
             return nil;
@@ -1389,8 +1417,12 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
                     return nil;
                 }
                 NSString *ext = [mediaType isEqualToString:@"video"] ? @"mp4" : @"jpg";
-                NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"mcp_media_%lld.%@", (long long)([[NSDate date] timeIntervalSince1970] * 1000), ext]];
-                [raw writeToFile:tmp atomically:YES];
+                NSString *name = [NSString stringWithFormat:@"mcp_media_%@.%@", NSUUID.UUID.UUIDString, ext];
+                NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+                if (![raw writeToFile:tmp options:NSDataWritingWithoutOverwriting error:NULL]) {
+                    if (error) *error = @"Cannot stage media import";
+                    return nil;
+                }
                 targetURL = [NSURL fileURLWithPath:tmp];
                 removeTemp = YES;
             } else {
@@ -1398,6 +1430,7 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
                 return nil;
             }
 
+            @try {
             __block NSString *createdId = nil;
             NSError *impErr = nil;
             SEL perfSel = NSSelectorFromString(@"performChangesAndWait:error:");
@@ -1418,25 +1451,23 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
                     }
                 };
                 BOOL ok = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(sharedLib, perfSel, blk, &impErr);
-                if (removeTemp && targetURL.path) [[NSFileManager defaultManager] removeItemAtPath:targetURL.path error:nil];
-                if (!ok) {
+                if (!ok || !createdId.length) {
                     if (error) *error = impErr.localizedDescription ?: @"Photo library import failed";
                     return nil;
                 }
-                if (createdId.length > 0) {
-                    if (![trackedIds containsObject:createdId]) {
-                        [trackedIds addObject:createdId];
-                    }
-                    NSData *outJson = [NSJSONSerialization dataWithJSONObject:trackedIds options:0 error:nil];
-                    [outJson writeToFile:trackedFile atomically:YES];
-                }
+                if (![trackedIds containsObject:createdId]) [trackedIds addObject:createdId];
+                NSData *outJson = [NSJSONSerialization dataWithJSONObject:trackedIds options:0 error:NULL];
+                BOOL tracked = [outJson writeToFile:trackedFile atomically:YES];
                 return @{
                     @"ok": @YES,
                     @"action": [NSString stringWithFormat:@"photos_%@", act],
                     @"local_identifier": createdId ?: [NSNull null],
                     @"media_type": mediaType,
-                    @"tracked_for_safe_clear": @(createdId.length > 0)
+                    @"tracked_for_safe_clear": @(tracked)
                 };
+            }
+            } @finally {
+                if (removeTemp && targetURL.path) [NSFileManager.defaultManager removeItemAtPath:targetURL.path error:NULL];
             }
         }
 
@@ -1446,17 +1477,40 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
             SEL delSel = NSSelectorFromString(@"deleteAssets:");
             SEL perfSel = NSSelectorFromString(@"performChangesAndWait:error:");
             if ([phChangeReqCls respondsToSelector:delSel] && [sharedLib respondsToSelector:perfSel]) {
+            if ((args[@"local_identifiers"] && ![args[@"local_identifiers"] isKindOfClass:NSArray.class]) ||
+                (args[@"ids"] && ![args[@"ids"] isKindOfClass:NSArray.class]) ||
+                (args[@"local_identifier"] && (![args[@"local_identifier"] isKindOfClass:NSString.class] ||
+                                                ![args[@"local_identifier"] length]))) {
+                if (error) *error = @"Invalid photo identifiers";
+                return nil;
+            }
                 NSArray *explicitIds = [args[@"local_identifiers"] isKindOfClass:NSArray.class] ? args[@"local_identifiers"]
                     : ([args[@"ids"] isKindOfClass:NSArray.class] ? args[@"ids"] : nil);
                 if (!explicitIds && [args[@"local_identifier"] isKindOfClass:NSString.class] && [args[@"local_identifier"] length] > 0) {
                     explicitIds = @[args[@"local_identifier"]];
                 }
-                BOOL confirmAll = [args[@"confirm_all"] boolValue] || [args[@"all"] boolValue] || [args[@"confirm"] boolValue];
-                NSUInteger limit = [args[@"limit"] respondsToSelector:@selector(unsignedIntegerValue)] ? [args[@"limit"] unsignedIntegerValue] : 0;
+            for (id assetID in explicitIds) {
+                if (![assetID isKindOfClass:NSString.class] || ![assetID length]) {
+                    if (error) *error = @"Invalid photo identifier";
+                    return nil;
+                }
+            }
+            BOOL confirmAll = NO;
+            for (NSString *key in @[@"confirm_all", @"all", @"confirm"]) {
+                if ([args[key] respondsToSelector:@selector(boolValue)] && [args[key] boolValue]) confirmAll = YES;
+            }
+            id rawLimit = args[@"limit"];
+            if (rawLimit && (![rawLimit respondsToSelector:@selector(integerValue)] ||
+                [rawLimit integerValue] < 0 || ([rawLimit integerValue] == 0 &&
+                ![rawLimit isEqual:@0] && ![rawLimit isEqual:@"0"]))) {
+                if (error) *error = @"Invalid photo limit";
+                return nil;
+            }
+            NSUInteger limit = (NSUInteger)[rawLimit integerValue];
 
                 NSArray<NSString *> *targetIds = nil;
                 NSString *scope = @"mcp_imported_only";
-                if (explicitIds.count > 0) {
+            if (explicitIds != nil) {
                     targetIds = explicitIds;
                     scope = @"explicit_identifiers";
                 } else if (!confirmAll) {
@@ -1479,22 +1533,47 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
                     targetIds = [targetIds subarrayWithRange:NSMakeRange(0, limit)];
                 }
 
-                id fetchRes = nil;
-                if (targetIds != nil && [phAssetCls respondsToSelector:fetchByIdSel]) {
+            if (targetIds && !targetIds.count)
+                return @{@"ok": @YES, @"action": @"photos_clear", @"deleted": @0, @"scope": scope};
+            id fetchRes = nil;
+            if (targetIds) {
+                if ([phAssetCls respondsToSelector:fetchByIdSel])
                     fetchRes = ((id (*)(id, SEL, id, id))objc_msgSend)(phAssetCls, fetchByIdSel, targetIds, nil);
-                } else if (confirmAll && [phAssetCls respondsToSelector:fetchAllSel]) {
-                    fetchRes = ((id (*)(id, SEL, id))objc_msgSend)(phAssetCls, fetchAllSel, nil);
+            } else if (confirmAll && [phAssetCls respondsToSelector:fetchAllSel]) {
+                id options = nil;
+                Class phFetchOptsCls = NSClassFromString(@"PHFetchOptions");
+                if (phFetchOptsCls) {
+                    options = [[phFetchOptsCls alloc] init];
                 }
-
-                NSUInteger total = [fetchRes respondsToSelector:@selector(count)] ? [fetchRes count] : 0;
-                if (total == 0) {
-                    if (targetIds.count > 0 && [scope isEqualToString:@"mcp_imported_only"]) {
-                        [trackedIds removeObjectsInArray:targetIds];
-                        NSData *outJson = [NSJSONSerialization dataWithJSONObject:trackedIds options:0 error:nil];
-                        [outJson writeToFile:trackedFile atomically:YES];
+                if (limit > 0) {
+                    SEL setLimitSel = NSSelectorFromString(@"setFetchLimit:");
+                    if (!options || ![options respondsToSelector:setLimitSel]) {
+                        if (error) *error = @"Photo limit unavailable";
+                        return nil;
                     }
-                    return @{@"ok": @YES, @"action": @"photos_clear", @"deleted": @0, @"scope": scope};
+                    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(options, setLimitSel, (NSUInteger)limit);
                 }
+                fetchRes = ((id (*)(id, SEL, id))objc_msgSend)(phAssetCls, fetchAllSel, options);
+            }
+            if (![fetchRes respondsToSelector:@selector(count)] ||
+                ![fetchRes conformsToProtocol:@protocol(NSFastEnumeration)] ||
+                (limit && [fetchRes count] > limit)) {
+                if (error) *error = @"Could not verify photo selection";
+                return nil;
+            }
+            NSUInteger total = [fetchRes count];
+            if (!total) return @{@"ok": @YES, @"action": @"photos_clear", @"deleted": @0, @"scope": scope};
+            NSSet *trackedSet = [NSSet setWithArray:trackedIds];
+            NSMutableSet *deletedIDs = [NSMutableSet set];
+            SEL lidSel = NSSelectorFromString(@"localIdentifier");
+            for (id asset in fetchRes) {
+                if ([asset respondsToSelector:lidSel]) {
+                    NSString *lid = ((id (*)(id, SEL))objc_msgSend)(asset, lidSel);
+                    if ([lid isKindOfClass:[NSString class]] && lid.length && [trackedSet containsObject:lid]) {
+                        [deletedIDs addObject:lid];
+                    }
+                }
+            }
 
                 NSError *delErr = nil;
                 void (^delBlk)(void) = ^{
@@ -1505,11 +1584,7 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
                     if (error) *error = delErr.localizedDescription ?: @"Photos clear failed";
                     return nil;
                 }
-                if (targetIds.count > 0) {
-                    [trackedIds removeObjectsInArray:targetIds];
-                } else if (confirmAll) {
-                    [trackedIds removeAllObjects];
-                }
+            [trackedIds removeObjectsInArray:deletedIDs.allObjects];
                 NSData *outJson = [NSJSONSerialization dataWithJSONObject:trackedIds options:0 error:nil];
                 [outJson writeToFile:trackedFile atomically:YES];
                 return @{@"ok": @YES, @"action": @"photos_clear", @"deleted": @(total), @"scope": scope};
@@ -1759,11 +1834,89 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
     };
 }
 
+static BOOL MCPConfigureForwardFD(int fd) {
+    int yes = 1;
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 &&
+           fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
+           setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) == 0;
+}
+
+static void MCPStopListener(NSMutableDictionary *entry) {
+    @synchronized (entry) {
+        if (![entry[@"stopped"] boolValue]) {
+            entry[@"stopped"] = @YES;
+            (void)shutdown([entry[@"listen_fd"] intValue], SHUT_RDWR);
+        }
+    }
+}
+
+static BOOL MCPForwardStopped(NSMutableDictionary *entry) {
+    @synchronized (entry) { return [entry[@"stopped"] boolValue]; }
+}
+
+static void MCPDrainForwardPair(int client, int upstream, NSMutableDictionary *entry,
+                                NSTimeInterval idle) {
+    int fd[2] = {client, upstream};
+    uint8_t buf[2][8192];
+    size_t start[2] = {0}, end[2] = {0};
+    BOOL eof[2] = {NO, NO};
+    NSProcessInfo *clock = NSProcessInfo.processInfo;
+    NSTimeInterval last = clock.systemUptime;
+    while (!MCPForwardStopped(entry)) {
+        if (idle > 0 && clock.systemUptime - last >= idle) return;
+        struct pollfd p[2] = {0};
+        for (int i = 0; i < 2; ++i) {
+            if (!eof[i] && start[i] == end[i]) p[i].events |= POLLIN;
+            if (start[1-i] < end[1-i]) p[i].events |= POLLOUT;
+            p[i].fd = p[i].events ? fd[i] : -1;
+        }
+        if (p[0].fd < 0 && p[1].fd < 0) return;
+        int ready = poll(p, 2, 200);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) return;
+        if (!ready) continue;
+        for (int i = 0; i < 2; ++i) {
+            int other = 1 - i;
+            if (p[i].revents & (POLLERR | POLLNVAL)) return;
+            if ((p[i].events & POLLIN) && (p[i].revents & (POLLIN | POLLHUP))) {
+                ssize_t n = recv(fd[i], buf[i], sizeof(buf[i]), 0);
+                if (n > 0) {
+                    start[i] = 0;
+                    end[i] = (size_t)n;
+                    last = clock.systemUptime;
+                } else if (!n) {
+                    eof[i] = YES;
+                    (void)shutdown(fd[other], SHUT_WR);
+                } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) return;
+            }
+            if (p[i].revents & POLLOUT) {
+                ssize_t n = send(fd[i], buf[other] + start[other], end[other] - start[other], 0);
+                if (n > 0) {
+                    start[other] += (size_t)n;
+                    last = clock.systemUptime;
+                } else if (!n || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) return;
+            } else if ((p[i].events & POLLOUT) && (p[i].revents & POLLHUP)) {
+                return;
+            }
+        }
+    }
+}
+
 - (NSDictionary *)portForwardWithArgs:(NSDictionary *)args
                                 error:(NSString **)error {
     if (error) *error = nil;
-    uint16_t listenPort = (uint16_t)[args[@"listen_port"] ?: args[@"local_port"] ?: args[@"device_port"] ?: args[@"port"] integerValue];
-    uint16_t targetPort = (uint16_t)[args[@"target_port"] ?: args[@"remote_port"] ?: args[@"host_port"] ?: args[@"to_port"] integerValue];
+    id listenValue = args[@"listen_port"] ?: args[@"local_port"] ?: args[@"device_port"] ?: args[@"port"] ?: @0;
+    id targetValue = args[@"target_port"] ?: args[@"remote_port"] ?: args[@"host_port"] ?: args[@"to_port"] ?: @0;
+    if (![listenValue respondsToSelector:@selector(integerValue)] ||
+        ![targetValue respondsToSelector:@selector(integerValue)] ||
+        [listenValue integerValue] < 0 || [listenValue integerValue] > UINT16_MAX ||
+        [targetValue integerValue] < 0 || [targetValue integerValue] > UINT16_MAX) {
+        if (error) *error = @"Invalid port";
+        return nil;
+    }
+    uint16_t listenPort = (uint16_t)[listenValue integerValue];
+    uint16_t targetPort = (uint16_t)[targetValue integerValue];
     if (targetPort == 0 && listenPort > 0) {
         targetPort = listenPort;
     }
@@ -1797,31 +1950,23 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
     }
 
     if ([action isEqualToString:@"stop"]) {
-        if (listenPort == 0) {
-            NSMutableArray *stoppedPorts = [NSMutableArray array];
-            @synchronized (_portForwards) {
-                for (NSString *k in [_portForwards allKeys]) {
-                    NSMutableDictionary *entry = _portForwards[k];
-                    if (entry && entry[@"listen_fd"]) {
-                        entry[@"stopped"] = @YES;
-                        close([entry[@"listen_fd"] intValue]);
-                    }
-                    if (entry[@"listen_port"]) [stoppedPorts addObject:entry[@"listen_port"]];
-                }
-                [_portForwards removeAllObjects];
-            }
-            return @{@"ok": @YES, @"action": @"stop_all", @"stopped_ports": stoppedPorts};
-        }
-        NSString *key = [NSString stringWithFormat:@"%u", listenPort];
-        NSMutableDictionary *entry = nil;
+        NSString *key = [NSString stringWithFormat:@"%u", (unsigned)listenPort];
+        NSMutableArray *stoppedPorts = [NSMutableArray array];
+        NSMutableArray *pending = [NSMutableArray array];
         @synchronized (_portForwards) {
-            entry = _portForwards[key];
-            if (entry) [_portForwards removeObjectForKey:key];
+            NSArray *keys = listenPort ? @[key] : [_portForwards allKeys];
+            for (NSString *k in keys) {
+                NSMutableDictionary *entry = _portForwards[k];
+                if (!entry) continue;
+                MCPStopListener(entry);
+                [stoppedPorts addObject:entry[@"listen_port"]];
+                [pending addObject:entry[@"done"]];
+                [_portForwards removeObjectForKey:k];
+            }
         }
-        if (entry && entry[@"listen_fd"]) {
-            entry[@"stopped"] = @YES;
-            close([entry[@"listen_fd"] intValue]);
-        }
+        dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC);
+        for (dispatch_semaphore_t done in pending) (void)dispatch_semaphore_wait(done, until);
+        if (!listenPort) return @{@"ok": @YES, @"action": @"stop_all", @"stopped_ports": stoppedPorts};
         return @{@"ok": @YES, @"action": @"stop", @"listen_port": @(listenPort)};
     }
 
@@ -1831,13 +1976,33 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
         return nil;
     }
 
+    struct in_addr target = {0};
+    NSInteger maximum = [args[@"max_connections"] respondsToSelector:@selector(integerValue)]
+        ? [args[@"max_connections"] integerValue] : 0;
+    NSTimeInterval idle = [args[@"idle_timeout"] respondsToSelector:@selector(doubleValue)]
+        ? [args[@"idle_timeout"] doubleValue] : 0;
+    if (inet_pton(AF_INET, targetHost.UTF8String, &target) != 1 ||
+        maximum < 0 || !isfinite(idle) || idle < 0) {
+        if (error) *error = @"Invalid IPv4 target or connection limits";
+        return nil;
+    }
+    if (targetPort == listenPort && (target.s_addr == htonl(INADDR_LOOPBACK) ||
+                                     target.s_addr == htonl(INADDR_ANY))) {
+        if (error) *error = @"Forward target is the listener";
+        return nil;
+    }
     int srvFd = socket(AF_INET, SOCK_STREAM, 0);
     if (srvFd < 0) {
         if (error) *error = [NSString stringWithFormat:@"socket() failed: %s", strerror(errno)];
         return nil;
     }
     int yes = 1;
-    setsockopt(srvFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    if (!MCPConfigureForwardFD(srvFd) ||
+        setsockopt(srvFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) != 0) {
+        close(srvFd);
+        if (error) *error = @"Cannot configure listener";
+        return nil;
+    }
 
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
@@ -1859,48 +2024,78 @@ static NSArray<NSString *> *MCPExtractOTPCodes(NSString *text) {
         @"target_port": @(targetPort),
         @"stopped": @NO
     }];
-    @synchronized (_portForwards) {
-        if (_portForwards[key][@"listen_fd"]) {
-            close([_portForwards[key][@"listen_fd"] intValue]);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    state[@"done"] = done;
+    __block NSInteger active = 0;
+    NSMutableDictionary *registry = _portForwards;
+    @synchronized (registry) {
+        if (registry[key]) {
+            close(srvFd);
+            if (error) *error = @"Forward already registered";
+            return nil;
         }
-        _portForwards[key] = state;
+        registry[key] = state;
     }
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        while (![state[@"stopped"] boolValue]) {
+    dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    dispatch_async(queue, ^{
+        while (!MCPForwardStopped(state)) {
+            struct pollfd listener = { .fd = srvFd, .events = POLLIN };
+            int rc = poll(&listener, 1, 200);
+            if (rc < 0 && errno == EINTR) continue;
+            if (!rc) continue;
+            if (rc < 0 || !(listener.revents & POLLIN) || MCPForwardStopped(state)) break;
             int clientFd = accept(srvFd, NULL, NULL);
             if (clientFd < 0) {
-                if (errno == EINTR) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
                 break;
             }
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            @synchronized (state) {
+                if ([state[@"stopped"] boolValue] || (maximum && active >= maximum) ||
+                    !MCPConfigureForwardFD(clientFd)) {
+                    close(clientFd);
+                    continue;
+                }
+                ++active;
+            }
+            dispatch_async(queue, ^{
                 int upFd = socket(AF_INET, SOCK_STREAM, 0);
-                struct sockaddr_in upAddr = {0};
-                upAddr.sin_family = AF_INET;
-                upAddr.sin_port = htons(targetPort);
-                inet_pton(AF_INET, targetHost.UTF8String, &upAddr.sin_addr);
-                if (upFd < 0 || connect(upFd, (struct sockaddr *)&upAddr, sizeof(upAddr)) != 0) {
+                @try {
+                    if (upFd < 0 || !MCPConfigureForwardFD(upFd) || MCPForwardStopped(state)) return;
+                    struct sockaddr_in upAddr = {0};
+                    upAddr.sin_family = AF_INET;
+                    upAddr.sin_port = htons(targetPort);
+                    upAddr.sin_addr = target;
+                    if (connect(upFd, (struct sockaddr *)&upAddr, sizeof(upAddr)) != 0) {
+                        if (errno != EINPROGRESS && errno != EINTR) return;
+                        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 15.0;
+                        for (;;) {
+                            if (MCPForwardStopped(state) || NSProcessInfo.processInfo.systemUptime >= deadline) return;
+                            struct pollfd p = { .fd = upFd, .events = POLLOUT };
+                            int n = poll(&p, 1, 200);
+                            if (!n || (n < 0 && errno == EINTR)) continue;
+                            int status = 0;
+                            socklen_t length = (socklen_t)sizeof(status);
+                            if (n < 0 || !(p.revents & POLLOUT) ||
+                                getsockopt(upFd, SOL_SOCKET, SO_ERROR, &status, &length) || status) return;
+                            break;
+                        }
+                    }
+                    MCPDrainForwardPair(clientFd, upFd, state, idle);
+                } @finally {
                     if (upFd >= 0) close(upFd);
                     close(clientFd);
-                    return;
+                    @synchronized (state) { --active; }
                 }
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                    uint8_t buf[8192];
-                    ssize_t n;
-                    while ((n = recv(clientFd, buf, sizeof(buf), 0)) > 0) {
-                        send(upFd, buf, (size_t)n, 0);
-                    }
-                    shutdown(upFd, SHUT_WR);
-                });
-                uint8_t buf[8192];
-                ssize_t n;
-                while ((n = recv(upFd, buf, sizeof(buf), 0)) > 0) {
-                    send(clientFd, buf, (size_t)n, 0);
-                }
-                close(upFd);
-                close(clientFd);
             });
         }
+        @synchronized (registry) {
+            @synchronized (state) {
+                state[@"stopped"] = @YES;
+                close(srvFd);
+            }
+            if (registry[key] == state) [registry removeObjectForKey:key];
+        }
+        dispatch_semaphore_signal(done);
     });
 
     return @{

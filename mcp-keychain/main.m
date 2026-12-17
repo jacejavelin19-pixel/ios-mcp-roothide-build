@@ -197,6 +197,7 @@ static NSArray<NSDictionary *> *MCPQuerySystemKeychainSQLite(NSString *normClass
         if (db) sqlite3_close(db);
         return results;
     }
+    sqlite3_busy_timeout(db, 2000);
 
     const char *sql = "SELECT agrp, svce, acct, labl, '' FROM genp";
     if ([normClass isEqualToString:@"inet"]) {
@@ -208,31 +209,34 @@ static NSArray<NSDictionary *> *MCPQuerySystemKeychainSQLite(NSString *normClass
     }
 
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK && stmt) {
-        while (sqlite3_step(stmt) == SQLITE_ROW && (NSInteger)results.count < limit) {
-            NSString *agrp = MCPSQLiteColumnString(stmt, 0);
-            NSString *svce = MCPSQLiteColumnString(stmt, 1);
-            NSString *acct = MCPSQLiteColumnString(stmt, 2);
-            NSString *labl = MCPSQLiteColumnString(stmt, 3);
-            NSString *srvr = MCPSQLiteColumnString(stmt, 4);
+    @try {
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK && stmt) {
+            while (sqlite3_step(stmt) == SQLITE_ROW && (NSInteger)results.count < limit) {
+                NSString *agrp = MCPSQLiteColumnString(stmt, 0);
+                NSString *svce = MCPSQLiteColumnString(stmt, 1);
+                NSString *acct = MCPSQLiteColumnString(stmt, 2);
+                NSString *labl = MCPSQLiteColumnString(stmt, 3);
+                NSString *srvr = MCPSQLiteColumnString(stmt, 4);
 
-            if (service.length > 0 && ![svce isEqualToString:service] && ![srvr isEqualToString:service]) continue;
-            if (account.length > 0 && ![acct isEqualToString:account]) continue;
-            if (label.length > 0 && ![labl isEqualToString:label]) continue;
-            if (server.length > 0 && ![srvr isEqualToString:server]) continue;
-            if (accessGroup.length > 0 && ![agrp isEqualToString:accessGroup]) continue;
+                if (service.length > 0 && ![svce isEqualToString:service] && ![srvr isEqualToString:service]) continue;
+                if (account.length > 0 && ![acct isEqualToString:account]) continue;
+                if (label.length > 0 && ![labl isEqualToString:label]) continue;
+                if (server.length > 0 && ![srvr isEqualToString:server]) continue;
+                if (accessGroup.length > 0 && ![agrp isEqualToString:accessGroup]) continue;
 
-            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
-            if (svce.length > 0) entry[@"service"] = svce;
-            if (acct.length > 0) entry[@"account"] = acct;
-            if (labl.length > 0) entry[@"label"] = labl;
-            if (srvr.length > 0) entry[@"server"] = srvr;
-            if (agrp.length > 0) entry[@"access_group"] = agrp;
-            [results addObject:entry];
+                NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+                if (svce.length > 0) entry[@"service"] = svce;
+                if (acct.length > 0) entry[@"account"] = acct;
+                if (labl.length > 0) entry[@"label"] = labl;
+                if (srvr.length > 0) entry[@"server"] = srvr;
+                if (agrp.length > 0) entry[@"access_group"] = agrp;
+                [results addObject:entry];
+            }
         }
-        sqlite3_finalize(stmt);
+    } @finally {
+        if (stmt) sqlite3_finalize(stmt);
+        sqlite3_close(db);
     }
-    sqlite3_close(db);
     return results;
 }
 
@@ -300,18 +304,18 @@ int main(int argc, const char *argv[]) {
             CFTypeRef itemRef = NULL;
             status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &itemRef);
             if ((status != errSecSuccess || itemRef == NULL) && includeData && limit == 1) {
+                if (itemRef != NULL) { CFRelease(itemRef); itemRef = NULL; }
                 [query removeObjectForKey:(__bridge id)kSecReturnData];
-                itemRef = NULL;
                 status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &itemRef);
             }
             if ((status != errSecSuccess || itemRef == NULL) && limit > 1) {
+                if (itemRef != NULL) { CFRelease(itemRef); itemRef = NULL; }
                 query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
                 if (includeData) query[(__bridge id)kSecReturnData] = @YES;
-                itemRef = NULL;
                 status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &itemRef);
                 if (status != errSecSuccess || itemRef == NULL) {
+                    if (itemRef != NULL) { CFRelease(itemRef); itemRef = NULL; }
                     [query removeObjectForKey:(__bridge id)kSecReturnData];
-                    itemRef = NULL;
                     status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &itemRef);
                 }
             }
@@ -319,6 +323,7 @@ int main(int argc, const char *argv[]) {
             NSMutableArray *items = [NSMutableArray array];
             if (status == errSecSuccess && itemRef != NULL) {
                 id bridged = CFBridgingRelease(itemRef);
+                itemRef = NULL;
                 NSArray *rawItems = [bridged isKindOfClass:[NSArray class]] ? (NSArray *)bridged : @[bridged];
                 for (id obj in rawItems) {
                     if ((NSInteger)items.count >= limit) break;
@@ -347,10 +352,15 @@ int main(int argc, const char *argv[]) {
                             if ([dataObj isKindOfClass:[NSData class]]) {
                                 rowDict[(__bridge id)kSecValueData] = dataObj;
                             }
+                        } else if (dataRef != NULL) {
+                            CFRelease(dataRef);
                         }
                     }
                     [items addObject:MCPSerializeKeychainEntry(rowDict, includeData)];
                 }
+            } else if (itemRef != NULL) {
+                CFRelease(itemRef);
+                itemRef = NULL;
             }
 
             // Merge matching entries from the persistent MCP keychain store (handles iOS 18 RootHide SecItem* stubs)

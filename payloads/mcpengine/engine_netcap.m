@@ -1,6 +1,7 @@
 #import "engine_rpc.h"
 #include "fishhook.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
 #include <mach-o/dyld.h>
@@ -238,19 +239,23 @@ static void MCPCapWriteLineToPath(NSString *path, NSData *json) {
     if (fd < 0) return;
     const uint8_t *bytes = json.bytes;
     size_t rem = json.length;
+    BOOL ok = YES;
     while (rem > 0) {
         ssize_t w = write(fd, bytes, rem);
-        if (w <= 0) break;
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { ok = NO; break; }
         bytes += (size_t)w;
         rem -= (size_t)w;
     }
-    write(fd, "\n", 1);
+    if (ok) {
+        while (write(fd, "\n", 1) < 0 && errno == EINTR) {}
+    }
     close(fd);
 }
 
 static void MCPCapAppendRecord(NSDictionary *record) {
     if (!atomic_load(&g_mcpcap_active)) return;
-    if (![record isKindOfClass:[NSDictionary class]]) return;
+    if (![record isKindOfClass:[NSDictionary class]] || ![NSJSONSerialization isValidJSONObject:record]) return;
     NSData *json = [NSJSONSerialization dataWithJSONObject:record options:0 error:NULL];
     if (!json.length) return;
     dispatch_async(MCPCapLogQueue(), ^{
