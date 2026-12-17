@@ -24,7 +24,13 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          brew install ldid xz dpkg
+          # Zero-Homebrew toolchain bootstrap: fetch official prebuilt ldid and verify preinstalled xz (Theos uses built-in dm.pl for .deb packaging)
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64" -o "$HOME/.local/bin/ldid"
+          chmod +x "$HOME/.local/bin/ldid"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          which ldid xz
           git clone --recursive https://github.com/roothide/theos.git "$THEOS"
           "$THEOS/bin/install-sdk" iPhoneOS16.5
           xcodebuild -version

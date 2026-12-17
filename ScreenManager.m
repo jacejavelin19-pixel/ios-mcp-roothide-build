@@ -131,6 +131,7 @@ __attribute__((constructor)) static void _resolveScreenImageFunc(void) {
 
 @interface ScreenManager ()
 - (NSDictionary *)deviceInteractionStateOnMainThread;
++ (UIImage *)surfaceImageForEncoding;
 @end
 
 @implementation ScreenManager
@@ -331,8 +332,8 @@ __attribute__((constructor)) static void _resolveScreenImageFunc(void) {
     UIImage *image = nil;
     NSDictionary *payload = nil;
 
-    NSData *screenData = [ScreenManager getScreenDataWithQuantity:(NSInteger)round(kMCPScreenshotInitialJPEGQuality * 100.0)];
-    payload = [self payloadByEncodingImageData:screenData source:@"getScreenDataWithQuantity"];
+    image = [ScreenManager surfaceImageForEncoding];
+    payload = [self payloadByEncodingImage:image source:@"getScreenDataWithQuantity"];
     if (payload) return payload;
 
     image = [self screenshotImageFromRenderServerCapture];
@@ -350,13 +351,12 @@ __attribute__((constructor)) static void _resolveScreenImageFunc(void) {
     return nil;
 }
 
-+ (NSData *)getScreenDataWithQuantity:(NSInteger)quantity {
++ (UIImage *)surfaceImageForEncoding {
     SEL selector = NSSelectorFromString(@"createScreenIOSurface");
     if (![UIWindow respondsToSelector:selector] || !_UICreateCGImageFromIOSurfaceFunc) {
         return nil;
     }
 
-    CGFloat quality = MAX(MIN((CGFloat)quantity / 100.0, 1.0), 0.01);
     IOSurfaceRef ioSurfaceRef = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -374,20 +374,14 @@ __attribute__((constructor)) static void _resolveScreenImageFunc(void) {
 
     UIImage *screenImage = [UIImage imageWithCGImage:cgImageRef scale:[UIScreen mainScreen].scale orientation:UIImageOrientationUp];
     CGImageRelease(cgImageRef);
-    if (!screenImage) {
-        return nil;
-    }
-
-    return UIImageJPEGRepresentation(screenImage, quality);
+    return screenImage;
 }
 
-- (NSDictionary *)payloadByEncodingImageData:(NSData *)imageData source:(NSString *)source {
-    if (imageData.length == 0) return nil;
-
-    // Captures arrive at native pixel resolution, so the bytes are always re-encoded through
-    // encodedPayloadForImage to reach point size. There is no pass-through fast path.
-    UIImage *image = [UIImage imageWithData:imageData];
-    return [self payloadByEncodingImage:image source:source];
++ (NSData *)getScreenDataWithQuantity:(NSInteger)quantity {
+    UIImage *image = [self surfaceImageForEncoding];
+    if (!image) return nil;
+    CGFloat quality = MAX(MIN((CGFloat)quantity / 100.0, 1.0), 0.01);
+    return UIImageJPEGRepresentation(image, quality);
 }
 
 - (NSDictionary *)payloadByEncodingImage:(UIImage *)image source:(NSString *)source {

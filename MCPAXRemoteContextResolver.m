@@ -611,7 +611,16 @@ static BOOL MCPAXResolverSceneLooksVoiceOverLike(NSString *sceneIdentifier,
                            fromTarget:(id)target
                       resolutionTrace:(NSMutableArray<NSString *> *)trace
                                prefix:(NSString *)prefix {
-    if (!context || !target) return;
+    NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    [self collectSceneFields:context target:target trace:trace prefix:prefix seen:seen depth:0];
+}
+
+- (void)collectSceneFields:(MCPAXQueryContext *)context target:(id)target
+                     trace:(NSMutableArray<NSString *> *)trace prefix:(NSString *)prefix
+                      seen:(NSHashTable *)seen depth:(NSUInteger)depth {
+    if (!context || !target || depth >= 64 || [seen containsObject:target]) return;
+    if (context.sceneIdentifier.length && context.contextId && context.displayId) return;
+    [seen addObject:target];
 
     if (context.sceneIdentifier.length == 0) {
         for (NSString *selectorName in @[@"sceneIdentifier", @"sceneID", @"mainSceneIdentifier", @"persistentIdentifier", @"_baseSceneIdentifier", @"_sceneIdentifier", @"identifier"]) {
@@ -646,24 +655,14 @@ static BOOL MCPAXResolverSceneLooksVoiceOverLike(NSString *sceneIdentifier,
         }
     }
 
-    for (NSString *selectorName in @[@"scene", @"mainScene"]) {
-        id nestedTarget = [self invokeObjectSelector:NSSelectorFromString(selectorName) onTarget:target];
-        if (nestedTarget && nestedTarget != target) {
-            [self populateSceneFieldsForContext:context
-                                     fromTarget:nestedTarget
-                                resolutionTrace:trace
-                                         prefix:[NSString stringWithFormat:@"%@.%@", prefix, selectorName]];
-        }
-    }
-
-    for (NSString *selectorName in @[@"display", @"fbsDisplay", @"clientProcess", @"hostProcess"]) {
-        id nestedTarget = [self invokeObjectSelector:NSSelectorFromString(selectorName) onTarget:target];
-        if (nestedTarget && nestedTarget != target) {
-            [self populateSceneFieldsForContext:context
-                                     fromTarget:nestedTarget
-                                resolutionTrace:trace
-                                         prefix:[NSString stringWithFormat:@"%@.%@", prefix, selectorName]];
-        }
+    if (context.sceneIdentifier.length && context.contextId && context.displayId) return;
+    for (NSString *name in @[@"scene", @"mainScene", @"display", @"fbsDisplay", @"clientProcess", @"hostProcess"]) {
+        id next = [self invokeObjectSelector:NSSelectorFromString(name) onTarget:target];
+        if (!next || [seen containsObject:next]) continue;
+        [self collectSceneFields:context target:next trace:trace
+                          prefix:[NSString stringWithFormat:@"%@.%@", prefix, name]
+                            seen:seen depth:depth + 1];
+        if (context.sceneIdentifier.length && context.contextId && context.displayId) return;
     }
 
     id contextsValue = [self invokeObjectSelector:@selector(contexts) onTarget:target];
@@ -671,13 +670,11 @@ static BOOL MCPAXResolverSceneLooksVoiceOverLike(NSString *sceneIdentifier,
     NSUInteger contextIndex = 0;
     for (id contextTarget in contexts) {
         if (!contextTarget || contextTarget == target) continue;
-        [self populateSceneFieldsForContext:context
-                                 fromTarget:contextTarget
-                            resolutionTrace:trace
-                                     prefix:[NSString stringWithFormat:@"%@.contexts[%lu]",
-                                             prefix,
-                                             (unsigned long)contextIndex]];
+        [self collectSceneFields:context target:contextTarget trace:trace
+                          prefix:[NSString stringWithFormat:@"%@.contexts[%lu]", prefix, (unsigned long)contextIndex]
+                            seen:seen depth:depth + 1];
         contextIndex++;
+        if (context.sceneIdentifier.length && context.contextId && context.displayId) break;
     }
 }
 

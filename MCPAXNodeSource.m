@@ -45,7 +45,6 @@ static NSString *MCPAXNodeCompactFrameString(NSDictionary *frame);
 static NSString *MCPAXNodeStringFromValue(id value);
 static id MCPAXNodeNormalizedValue(id value);
 static id MCPAXNodeSanitizeSnapshotValue(id value, NSInteger depth);
-static NSDictionary *MCPAXNodePipelineProbeValueSummary(id value);
 static BOOL MCPAXNodeStringLooksLikeAXError(NSString *value);
 static NSArray<NSValue *> *MCPAXNodeScreenProbePoints(CGRect bounds);
 
@@ -114,95 +113,6 @@ static NSDictionary *MCPAXNodePointDictionary(CGPoint point) {
         @"x": @((int)lrint(point.x)),
         @"y": @((int)lrint(point.y))
     };
-}
-
-static NSString *MCPAXNodePipelineProbeTruncatedDescription(id value) {
-    if (!value) return nil;
-    NSString *description = nil;
-    @try {
-        description = [value description];
-    } @catch (__unused NSException *exception) {
-        description = nil;
-    }
-    if (description.length > 240) {
-        return [[description substringToIndex:240] stringByAppendingString:@"…"];
-    }
-    return description;
-}
-
-static NSDictionary *MCPAXNodePipelineProbeValueSummary(id value) {
-    if (!value || value == NSNull.null) {
-        return @{@"present": @NO};
-    }
-
-    NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-    summary[@"present"] = @YES;
-    NSString *className = NSStringFromClass([value class]);
-    if (className.length > 0) summary[@"class"] = className;
-    @try {
-        summary[@"cfTypeId"] = @((unsigned long)CFGetTypeID((__bridge CFTypeRef)value));
-    } @catch (__unused NSException *exception) {
-    }
-
-    if ([value isKindOfClass:[NSString class]]) {
-        NSString *stringValue = (NSString *)value;
-        summary[@"type"] = @"string";
-        summary[@"length"] = @(stringValue.length);
-        summary[@"value"] = stringValue.length > 240 ?
-            [[stringValue substringToIndex:240] stringByAppendingString:@"…"] :
-            stringValue;
-        return summary;
-    }
-
-    if ([value isKindOfClass:[NSNumber class]]) {
-        summary[@"type"] = @"number";
-        summary[@"value"] = value;
-        return summary;
-    }
-
-    if ([value isKindOfClass:[NSArray class]]) {
-        NSArray *array = (NSArray *)value;
-        summary[@"type"] = @"array";
-        summary[@"count"] = @(array.count);
-        NSMutableArray *itemClasses = [NSMutableArray array];
-        NSUInteger limit = MIN((NSUInteger)array.count, (NSUInteger)6);
-        for (NSUInteger idx = 0; idx < limit; idx++) {
-            id item = array[idx];
-            NSString *itemClass = item ? NSStringFromClass([item class]) : @"nil";
-            [itemClasses addObject:itemClass ?: @"NSObject"];
-        }
-        if (itemClasses.count > 0) summary[@"firstItemClasses"] = itemClasses;
-        return summary;
-    }
-
-    if ([value isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)value;
-        summary[@"type"] = @"dictionary";
-        summary[@"count"] = @(dict.count);
-        NSArray *keys = dict.allKeys;
-        if (keys.count > 0) {
-            NSUInteger limit = MIN((NSUInteger)keys.count, (NSUInteger)12);
-            NSMutableArray *keyStrings = [NSMutableArray array];
-            for (NSUInteger idx = 0; idx < limit; idx++) {
-                NSString *keyString = [keys[idx] description] ?: @"";
-                [keyStrings addObject:keyString];
-            }
-            summary[@"sampleKeys"] = keyStrings;
-        }
-        return summary;
-    }
-
-    if ([value isKindOfClass:[NSValue class]]) {
-        summary[@"type"] = @"value";
-        NSString *description = MCPAXNodePipelineProbeTruncatedDescription(value);
-        if (description.length > 0) summary[@"description"] = description;
-        return summary;
-    }
-
-    summary[@"type"] = @"object";
-    NSString *description = MCPAXNodePipelineProbeTruncatedDescription(value);
-    if (description.length > 0) summary[@"description"] = description;
-    return summary;
 }
 
 static BOOL MCPAXNodeCGRectFromObject(id object, CGRect *frame) {
@@ -318,30 +228,6 @@ static id MCPAXNodeMsgSendObjectArg(id target, SEL selector, id arg) {
     return ((id (*)(id, SEL, id))objc_msgSend)(target, selector, arg);
 }
 
-static id MCPAXNodeMsgSendObjectUIntArg(id target, SEL selector, uint32_t arg) {
-    if (!target || !selector || ![target respondsToSelector:selector]) return nil;
-    return ((id (*)(id, SEL, uint32_t))objc_msgSend)(target, selector, arg);
-}
-
-static unsigned long long MCPAXNodeUnsignedLongLongSelector(id target, SEL selector, BOOL *didRead) {
-    if (didRead) *didRead = NO;
-    if (!target || !selector || ![target respondsToSelector:selector]) return 0;
-    if (didRead) *didRead = YES;
-    return ((unsigned long long (*)(id, SEL))objc_msgSend)(target, selector);
-}
-
-static BOOL MCPAXNodeCGRectSelector(id target, SEL selector, CGRect *frame) {
-    if (!frame) return NO;
-    if (!target || !selector || ![target respondsToSelector:selector]) return NO;
-    *frame = ((CGRect (*)(id, SEL))objc_msgSend)(target, selector);
-    return YES;
-}
-
-static BOOL MCPAXNodeBoolSelector(id target, SEL selector, BOOL fallbackValue) {
-    if (!target || !selector || ![target respondsToSelector:selector]) return fallbackValue;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
-}
-
 static NSString *MCPAXNodeStringFromValue(id value) {
     if (!value || value == NSNull.null) return nil;
     if ([value isKindOfClass:[NSString class]]) return value;
@@ -429,397 +315,14 @@ static NSArray *MCPAXNodeCollectionToArray(id value) {
     return nil;
 }
 
-static NSString *MCPAXNodeWrapperFingerprint(id element) {
-    if (!element) return nil;
-    id uiElement = MCPAXNodeMsgSendObject(element, @selector(uiElement));
-    if (uiElement) {
-        return [NSString stringWithFormat:@"uie:%p", (__bridge void *)uiElement];
-    }
-    return [NSString stringWithFormat:@"obj:%p", element];
-}
-
-static BOOL MCPAXNodeWrapperMatchesPid(id element, MCPAXAttributeBridge *attributeBridge, pid_t expectedPid) {
-    if (!element || expectedPid <= 0 || !attributeBridge) return YES;
-
-    id uiElement = MCPAXNodeMsgSendObject(element, @selector(uiElement));
-    if (!uiElement) {
-        id application = MCPAXNodeMsgSendObject(element, @selector(application));
-        uiElement = MCPAXNodeMsgSendObject(application, @selector(uiElement));
-    }
-    if (!uiElement) return YES;
-
-    pid_t resolvedPid = 0;
-    if (![attributeBridge getPid:&resolvedPid fromElement:(__bridge AXUIElementRef)uiElement]) {
-        return YES;
-    }
-    return resolvedPid <= 0 || resolvedPid == expectedPid;
-}
-
-static BOOL MCPAXNodeAppendUniqueRoot(NSMutableArray *roots,
-                                      NSMutableSet<NSString *> *rootFingerprints,
-                                      id root,
-                                      MCPAXAttributeBridge *attributeBridge,
-                                      pid_t expectedPid) {
-    if (!root) return NO;
-    if (!MCPAXNodeWrapperMatchesPid(root, attributeBridge, expectedPid)) return NO;
-
-    NSString *fingerprint = MCPAXNodeWrapperFingerprint(root);
-    if (fingerprint.length > 0) {
-        if ([rootFingerprints containsObject:fingerprint]) {
-            return NO;
-        }
-        [rootFingerprints addObject:fingerprint];
-    }
-
-    [roots addObject:root];
-    return YES;
-}
-
-static void MCPAXNodeAppendRootsFromValue(NSMutableArray *roots,
-                                          NSMutableSet<NSString *> *rootFingerprints,
-                                          id value,
-                                          NSString *sourceKey,
-                                          NSMutableDictionary<NSString *, NSNumber *> *rootSourceCounts,
-                                          MCPAXAttributeBridge *attributeBridge,
-                                          pid_t expectedPid) {
-    NSInteger addedCount = 0;
-    if ([value isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)value) {
-            if (MCPAXNodeAppendUniqueRoot(roots, rootFingerprints, item, attributeBridge, expectedPid)) {
-                addedCount++;
-            }
-        }
-    } else if (MCPAXNodeAppendUniqueRoot(roots, rootFingerprints, value, attributeBridge, expectedPid)) {
-        addedCount = 1;
-    }
-
-    if (sourceKey.length > 0 && rootSourceCounts) {
-        rootSourceCounts[sourceKey] = @(addedCount);
-    }
-}
-
-static NSString *MCPAXNodeCompactSummaryFromCounts(NSDictionary<NSString *, NSNumber *> *counts) {
-    if (![counts isKindOfClass:[NSDictionary class]] || counts.count == 0) return nil;
-
-    NSArray<NSString *> *keys = [[counts allKeys] sortedArrayUsingSelector:@selector(compare:)];
-    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:keys.count];
-    for (NSString *key in keys) {
-        NSNumber *value = [counts[key] isKindOfClass:[NSNumber class]] ? counts[key] : nil;
-        if (!value) continue;
-        [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
-    }
-    return parts.count > 0 ? [parts componentsJoinedByString:@","] : nil;
-}
-
-static NSNumber *MCPAXNodeResolvedPidForDiagnosticValue(id value, MCPAXAttributeBridge *attributeBridge) {
-    if (!value || !attributeBridge || value == NSNull.null) return nil;
-    if ([value isKindOfClass:[NSArray class]] ||
-        [value isKindOfClass:[NSDictionary class]] ||
-        [value isKindOfClass:[NSString class]] ||
-        [value isKindOfClass:[NSNumber class]]) {
-        return nil;
-    }
-
-    id element = value;
-    if ([value respondsToSelector:@selector(uiElement)]) {
-        element = MCPAXNodeMsgSendObject(value, @selector(uiElement));
-    }
-    if (!element) return nil;
-
-    pid_t resolvedPid = 0;
-    @try {
-        if ([attributeBridge getPid:&resolvedPid fromElement:(__bridge AXUIElementRef)element] && resolvedPid > 0) {
-            return @(resolvedPid);
-        }
-    } @catch (__unused NSException *exception) {
-    }
-    return nil;
-}
-
-static NSDictionary *MCPAXNodeDiagnosticAssociationSummary(NSDictionary<NSString *, id> *directValues,
-                                                           MCPAXAttributeBridge *attributeBridge) {
-    if (![directValues isKindOfClass:[NSDictionary class]] || directValues.count == 0) return nil;
-
-    NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-
-    for (NSString *key in @[@"windowContextId", @"windowDisplayId", @"containerType"]) {
-        id value = MCPAXNodeNormalizedValue(directValues[key]);
-        if (value) summary[key] = value;
-    }
-
-    for (NSString *key in @[@"visibleFrame", @"focusableFrameForZoom", @"centerPoint", @"visiblePoint"]) {
-        id value = MCPAXNodeNormalizedValue(directValues[key]);
-        if (value) summary[key] = value;
-    }
-
-    for (NSString *key in @[@"userInputLabels", @"containerTypes"]) {
-        id value = MCPAXNodeSanitizeSnapshotValue(directValues[key], 0);
-        if (value) summary[key] = value;
-    }
-
-    for (NSString *key in @[@"url", @"path"]) {
-        NSString *value = MCPAXNodeStringFromValue(directValues[key]);
-        if (value.length > 0) summary[key] = value;
-    }
-
-    for (NSString *key in @[@"application", @"remoteApplication", @"elementParent", @"remoteParent"]) {
-        if (!directValues[key]) continue;
-        summary[[NSString stringWithFormat:@"%@Present", key]] = @YES;
-        NSNumber *resolvedPid = MCPAXNodeResolvedPidForDiagnosticValue(directValues[key], attributeBridge);
-        if (resolvedPid) {
-            summary[[NSString stringWithFormat:@"%@Pid", key]] = resolvedPid;
-        }
-    }
-
-    return summary.count > 0 ? summary : nil;
-}
-
-static NSString *MCPAXNodeCompactAssociationSummary(NSDictionary *association) {
-    if (![association isKindOfClass:[NSDictionary class]] || association.count == 0) return nil;
-
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    for (NSString *key in @[
-        @"applicationPid",
-        @"remoteApplicationPid",
-        @"elementParentPid",
-        @"remoteParentPid",
-        @"windowContextId",
-        @"windowDisplayId",
-        @"containerType"
-    ]) {
-        id value = association[key];
-        if ([value isKindOfClass:[NSNumber class]]) {
-            [parts addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
-        }
-    }
-
-    NSArray *userInputLabels = [association[@"userInputLabels"] isKindOfClass:[NSArray class]] ? association[@"userInputLabels"] : nil;
-    if (userInputLabels.count > 0) {
-        NSUInteger limit = MIN((NSUInteger)2, userInputLabels.count);
-        NSArray *sample = [userInputLabels subarrayWithRange:NSMakeRange(0, limit)];
-        [parts addObject:[NSString stringWithFormat:@"userInputLabels=%@", [sample componentsJoinedByString:@"|"]]];
-    }
-
-    NSString *frame = MCPAXNodeCompactFrameString(association[@"visibleFrame"]);
-    if (frame.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"visibleFrame=%@", frame]];
-    }
-
-    return parts.count > 0 ? [parts componentsJoinedByString:@", "] : nil;
-}
-
-static NSString *MCPAXNodeCompactDiagnosticsSummary(NSDictionary *diagnostics) {
-    if (![diagnostics isKindOfClass:[NSDictionary class]] || diagnostics.count == 0) return nil;
-
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSNumber *resolvedPid = [diagnostics[@"resolvedPid"] isKindOfClass:[NSNumber class]] ? diagnostics[@"resolvedPid"] : nil;
-    if (resolvedPid) {
-        [parts addObject:[NSString stringWithFormat:@"resolvedPid=%@", resolvedPid]];
-    }
-
-    NSString *role = [diagnostics[@"role"] isKindOfClass:[NSString class]] ? diagnostics[@"role"] : nil;
-    if (role.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"role=%@", role]];
-    }
-
-    NSString *publicCounts = MCPAXNodeCompactSummaryFromCounts(diagnostics[@"publicChildAttributeCounts"]);
-    if (publicCounts.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"public[%@]", publicCounts]];
-    }
-
-    NSString *numericCounts = MCPAXNodeCompactSummaryFromCounts(diagnostics[@"numericAttributeCounts"]);
-    if (numericCounts.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"numeric[%@]", numericCounts]];
-    }
-
-    NSString *xcCounts = MCPAXNodeCompactSummaryFromCounts(diagnostics[@"xcAttributeCounts"]);
-    if (xcCounts.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"xc[%@]", xcCounts]];
-    }
-
-    NSString *directCounts = MCPAXNodeCompactSummaryFromCounts(diagnostics[@"directAttributeCounts"]);
-    if (directCounts.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"direct[%@]", directCounts]];
-    }
-
-    NSString *association = MCPAXNodeCompactAssociationSummary(diagnostics[@"directAssociation"]);
-    if (association.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"assoc[%@]", association]];
-    }
-
-    NSString *rootCounts = MCPAXNodeCompactSummaryFromCounts(diagnostics[@"axelementRootCounts"]);
-    if (rootCounts.length > 0) {
-        [parts addObject:[NSString stringWithFormat:@"axelement[%@]", rootCounts]];
-    }
-
-    return parts.count > 0 ? [parts componentsJoinedByString:@"; "] : nil;
-}
-
-static BOOL MCPAXNodeNumberDictionaryHasPositiveValue(id value) {
-    if (![value isKindOfClass:[NSDictionary class]]) return NO;
-    for (id item in [(NSDictionary *)value allValues]) {
-        if ([item isKindOfClass:[NSNumber class]] && [(NSNumber *)item integerValue] > 0) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-static BOOL MCPAXNodeNumberDictionaryHasPositiveValueForKeys(id value, NSSet<NSString *> *keys) {
-    if (![value isKindOfClass:[NSDictionary class]] || keys.count == 0) return NO;
-    NSDictionary *dict = (NSDictionary *)value;
-    for (NSString *key in keys) {
-        NSNumber *number = [dict[key] isKindOfClass:[NSNumber class]] ? dict[key] : nil;
-        if (number.integerValue > 0) return YES;
-    }
-    return NO;
-}
-
-static BOOL MCPAXNodeDiagnosticsHasRenderablePayload(NSDictionary *diagnostics) {
-    if (![diagnostics isKindOfClass:[NSDictionary class]] || diagnostics.count == 0) return NO;
-
-    /*
-     iOS 14 can return a valid AX application ref plus bookkeeping-only fields
-     (pid/context/display id, or an error dictionary from userTestingSnapshot)
-     while exposing no real UI payload.  Treat only children/visible/focusable
-     candidates or real geometry/string payload as renderable; role/identifier
-     alone is not enough because it commonly describes only the app wrapper.
-     */
-    if (MCPAXNodeNumberDictionaryHasPositiveValueForKeys(diagnostics[@"publicChildAttributeCounts"],
-                                                        [NSSet setWithArray:@[
-                                                            (__bridge NSString *)kAXChildrenAttribute,
-                                                            @"AXVisibleChildren",
-                                                            @"AXWindows",
-                                                            @"AXElements"
-                                                        ]])) {
-        return YES;
-    }
-
-    if (MCPAXNodeNumberDictionaryHasPositiveValueForKeys(diagnostics[@"numericAttributeCounts"],
-                                                        [NSSet setWithArray:@[
-                                                            @"3015_visibleElements",
-                                                            @"5001_children"
-                                                        ]])) {
-        return YES;
-    }
-
-    if (MCPAXNodeNumberDictionaryHasPositiveValueForKeys(diagnostics[@"xcAttributeCounts"],
-                                                        [NSSet setWithArray:@[
-                                                            @"children",
-                                                            @"childrenCount",
-                                                            @"userTestingElements",
-                                                            @"visibleFrame"
-                                                        ]])) {
-        return YES;
-    }
-
-    NSSet<NSString *> *renderableDirectKeys = [NSSet setWithArray:@[
-        @"visibleElements",
-        @"elementsWithSemanticContext",
-        @"nativeFocusableElements",
-        @"explorerElements",
-        @"siriContentNativeFocusableElements",
-        @"siriContentElementsWithSemanticContext",
-        @"userInputLabels",
-        @"containerTypes",
-        @"visibleFrame",
-        @"focusableFrameForZoom",
-        @"containerType",
-        @"url",
-        @"path",
-        @"centerPoint",
-        @"visiblePoint"
-    ]];
-    if (MCPAXNodeNumberDictionaryHasPositiveValueForKeys(diagnostics[@"directAttributeCounts"], renderableDirectKeys)) {
-        return YES;
-    }
-
-    NSDictionary *snapshotSummary = [diagnostics[@"userTestingSnapshotSummary"] isKindOfClass:[NSDictionary class]] ? diagnostics[@"userTestingSnapshotSummary"] : nil;
-    NSNumber *snapshotChildCount = [snapshotSummary[@"childCount"] isKindOfClass:[NSNumber class]] ? snapshotSummary[@"childCount"] : nil;
-    NSString *snapshotLabel = [snapshotSummary[@"label"] isKindOfClass:[NSString class]] ? snapshotSummary[@"label"] : nil;
-    NSString *snapshotIdentifier = [snapshotSummary[@"identifier"] isKindOfClass:[NSString class]] ? snapshotSummary[@"identifier"] : nil;
-    if (snapshotChildCount.integerValue > 0 || snapshotLabel.length > 0 || snapshotIdentifier.length > 0) return YES;
-
-    return NO;
-}
-
-static BOOL MCPAXNodeDiagnosticsSuggestInactiveAXRuntime(NSDictionary *diagnostics) {
-    if (![diagnostics isKindOfClass:[NSDictionary class]] || diagnostics.count == 0) return NO;
-    NSNumber *resolvedPid = [diagnostics[@"resolvedPid"] isKindOfClass:[NSNumber class]] ? diagnostics[@"resolvedPid"] : nil;
-    if (!resolvedPid) return NO;
-    return !MCPAXNodeDiagnosticsHasRenderablePayload(diagnostics);
-}
-
-static NSString *MCPAXNodeInactiveRuntimeSkipReason(void) {
-    return @"skipped: app AX element was creatable, but all readable UI attributes/candidate counts were empty; this matches an inactive AXRuntime state and avoids slow position hit-test fallbacks";
-}
-
 static double MCPAXNodeSystemVersionNumber(void) {
     NSString *systemVersion = [[UIDevice currentDevice] systemVersion];
     return systemVersion.length > 0 ? systemVersion.doubleValue : 0.0;
 }
 
-static BOOL MCPAXNodeIsPreIOS15Runtime(void) {
-    double version = MCPAXNodeSystemVersionNumber();
-    return version > 0.0 && version < 15.0;
-}
-
 static BOOL MCPAXNodeIsIOS15Runtime(void) {
     double version = MCPAXNodeSystemVersionNumber();
     return version >= 15.0 && version < 16.0;
-}
-
-static NSInteger MCPAXNodeIntegerCount(NSDictionary *counts, NSString *key) {
-    NSNumber *number = [counts[key] isKindOfClass:[NSNumber class]] ? counts[key] : nil;
-    return number.integerValue;
-}
-
-static NSDictionary *MCPAXNodeTraversalGuardForDiagnostics(NSDictionary *diagnostics,
-                                                           NSInteger requestedMaxDepth,
-                                                           NSInteger requestedMaxElements) {
-    if (!MCPAXNodeIsPreIOS15Runtime()) return nil;
-    if (![diagnostics isKindOfClass:[NSDictionary class]] || diagnostics.count == 0) return nil;
-    if (requestedMaxDepth <= 2 && requestedMaxElements <= 50) return nil;
-
-    NSDictionary *directCounts = [diagnostics[@"directAttributeCounts"] isKindOfClass:[NSDictionary class]] ?
-        diagnostics[@"directAttributeCounts"] :
-        nil;
-    NSDictionary *numericCounts = [diagnostics[@"numericAttributeCounts"] isKindOfClass:[NSDictionary class]] ?
-        diagnostics[@"numericAttributeCounts"] :
-        nil;
-
-    NSInteger visibleCount = MAX(MCPAXNodeIntegerCount(directCounts, @"visibleElements"),
-                                 MCPAXNodeIntegerCount(numericCounts, @"3015_visibleElements"));
-    NSInteger explorerCount = MCPAXNodeIntegerCount(directCounts, @"explorerElements");
-    NSInteger nativeFocusableCount = MAX(MCPAXNodeIntegerCount(directCounts, @"nativeFocusableElements"),
-                                         MCPAXNodeIntegerCount(directCounts, @"siriContentNativeFocusableElements"));
-
-    /*
-     On iOS 14, SpringBoard-hosted AXRuntime can expose a large first-level
-     candidate set for complex third-party apps while deeper AX attribute
-     crawling may trap inside AXRuntime/UIAccessibility and take SpringBoard
-     down.  A shallow tree still returns actionable elements, so cap the crawl
-     before walking risky descendants.  Small/system apps are left unchanged.
-     */
-    BOOL complexCandidateSet = (visibleCount >= 20 || explorerCount >= 30 || nativeFocusableCount >= 10);
-    if (!complexCandidateSet) return nil;
-
-    NSInteger cappedDepth = MIN(requestedMaxDepth, 2);
-    NSInteger cappedElements = MIN(requestedMaxElements, 50);
-    if (cappedDepth == requestedMaxDepth && cappedElements == requestedMaxElements) return nil;
-
-    NSMutableDictionary *guard = [NSMutableDictionary dictionary];
-    guard[@"applied"] = @YES;
-    guard[@"reason"] = @"ios14_complex_app_shallow_traversal_guard";
-    guard[@"requestedMaxDepth"] = @(requestedMaxDepth);
-    guard[@"requestedMaxElements"] = @(requestedMaxElements);
-    guard[@"effectiveMaxDepth"] = @(cappedDepth);
-    guard[@"effectiveMaxElements"] = @(cappedElements);
-    guard[@"visibleElements"] = @(visibleCount);
-    guard[@"explorerElements"] = @(explorerCount);
-    guard[@"nativeFocusableElements"] = @(nativeFocusableCount);
-    guard[@"systemVersion"] = [[UIDevice currentDevice] systemVersion] ?: @"unknown";
-    return guard;
 }
 
 static NSDictionary *MCPAXNodeIOS15SnapshotGuard(NSInteger requestedMaxDepth,
@@ -1230,33 +733,6 @@ static BOOL MCPAXNodeIsLowSignalLeafWrapper(NSDictionary *node) {
     return YES;
 }
 
-static NSComparisonResult MCPAXNodeCompareNodesByFrame(NSDictionary *lhs, NSDictionary *rhs) {
-    NSDictionary *leftFrame = [lhs isKindOfClass:[NSDictionary class]] ? lhs[@"frame"] : nil;
-    NSDictionary *rightFrame = [rhs isKindOfClass:[NSDictionary class]] ? rhs[@"frame"] : nil;
-
-    CGFloat ly = [leftFrame[@"y"] doubleValue];
-    CGFloat ry = [rightFrame[@"y"] doubleValue];
-    if (ly < ry) return NSOrderedAscending;
-    if (ly > ry) return NSOrderedDescending;
-
-    CGFloat lx = [leftFrame[@"x"] doubleValue];
-    CGFloat rx = [rightFrame[@"x"] doubleValue];
-    if (lx < rx) return NSOrderedAscending;
-    if (lx > rx) return NSOrderedDescending;
-
-    NSString *llabel = [lhs[@"label"] isKindOfClass:[NSString class]] ? lhs[@"label"] : @"";
-    NSString *rlabel = [rhs[@"label"] isKindOfClass:[NSString class]] ? rhs[@"label"] : @"";
-    if (llabel.length == 0) {
-        NSArray<NSString *> *semanticLabels = MCPAXNodeSemanticLabels(lhs);
-        llabel = semanticLabels.firstObject ?: @"";
-    }
-    if (rlabel.length == 0) {
-        NSArray<NSString *> *semanticLabels = MCPAXNodeSemanticLabels(rhs);
-        rlabel = semanticLabels.firstObject ?: @"";
-    }
-    return [llabel compare:rlabel];
-}
-
 static NSString *MCPAXNodePointerStringForObject(id value) {
     if (!value || value == NSNull.null) return nil;
     return [NSString stringWithFormat:@"%p", (__bridge const void *)value];
@@ -1305,23 +781,18 @@ static void MCPAXNodeMergeChildrenArrays(NSMutableDictionary *into, NSDictionary
     }
 
     NSMutableOrderedSet *ordered = [NSMutableOrderedSet orderedSet];
+    NSMutableSet<NSString *> *seen = [NSMutableSet setWithCapacity:lhs.count + rhs.count];
     for (NSDictionary *child in lhs) {
         NSString *fingerprint = MCPAXNodeFingerprintForNode(child) ?: [child description];
         if (fingerprint.length > 0) {
             [ordered addObject:child];
+            [seen addObject:fingerprint];
         }
     }
     for (NSDictionary *child in rhs) {
         NSString *fingerprint = MCPAXNodeFingerprintForNode(child) ?: [child description];
-        BOOL exists = NO;
-        for (NSDictionary *existing in ordered.array) {
-            NSString *existingFingerprint = MCPAXNodeFingerprintForNode(existing) ?: [existing description];
-            if ([existingFingerprint isEqualToString:fingerprint]) {
-                exists = YES;
-                break;
-            }
-        }
-        if (!exists) {
+        if (!fingerprint || ![seen containsObject:fingerprint]) {
+            if (fingerprint) [seen addObject:fingerprint];
             [ordered addObject:child];
         }
     }
@@ -1444,6 +915,8 @@ static NSArray<NSDictionary *> *MCPAXNodeNormalizedCandidateChildren(NSArray<NSD
         }
     }
 
+    NSMapTable *parentOf = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                                                valueOptions:NSPointerFunctionsStrongMemory];
     NSMutableArray<NSMutableDictionary *> *topLevel = [NSMutableArray array];
     for (NSMutableDictionary *child in mergedChildren) {
         NSString *parentRef = [child[@"_parent_ax_ref"] isKindOfClass:[NSString class]] ? child[@"_parent_ax_ref"] : nil;
@@ -1451,7 +924,9 @@ static NSArray<NSDictionary *> *MCPAXNodeNormalizedCandidateChildren(NSArray<NSD
             parentRef = [child[@"_remote_parent_ax_ref"] isKindOfClass:[NSString class]] ? child[@"_remote_parent_ax_ref"] : nil;
         }
         NSMutableDictionary *parentNode = parentRef.length > 0 ? byElementRef[parentRef] : nil;
-        if (!parentNode || parentNode == child) {
+        id ancestor = parentNode;
+        while (ancestor && ancestor != child) ancestor = [parentOf objectForKey:ancestor];
+        if (!parentNode || ancestor == child) {
             [topLevel addObject:child];
             continue;
         }
@@ -1472,6 +947,7 @@ static NSArray<NSDictionary *> *MCPAXNodeNormalizedCandidateChildren(NSArray<NSD
         if (!duplicate) {
             [parentChildren addObject:child];
             parentNode[@"children"] = parentChildren;
+            [parentOf setObject:parentNode forKey:child];
         }
     }
 
@@ -1495,71 +971,6 @@ static NSArray<NSValue *> *MCPAXNodeScreenProbePoints(CGRect bounds) {
         [NSValue valueWithCGPoint:CGPointMake(midX, quarterY)],
         [NSValue valueWithCGPoint:CGPointMake(midX, lowerY)]
     ];
-}
-
-static NSArray<NSValue *> *MCPAXNodeDebugGridProbePoints(CGRect bounds) {
-    if (CGRectIsEmpty(bounds)) return @[];
-
-    CGFloat minX = CGRectGetMinX(bounds);
-    CGFloat minY = CGRectGetMinY(bounds);
-    CGFloat width = CGRectGetWidth(bounds);
-    CGFloat height = CGRectGetHeight(bounds);
-
-    return @[
-        [NSValue valueWithCGPoint:CGPointMake(minX + width * 0.5, minY + height * 0.5)],
-        [NSValue valueWithCGPoint:CGPointMake(minX + width * 0.3, minY + height * 0.3)],
-        [NSValue valueWithCGPoint:CGPointMake(minX + width * 0.7, minY + height * 0.3)],
-        [NSValue valueWithCGPoint:CGPointMake(minX + width * 0.3, minY + height * 0.7)],
-        [NSValue valueWithCGPoint:CGPointMake(minX + width * 0.7, minY + height * 0.7)]
-    ];
-}
-
-static NSString *MCPAXNodeAccessibilityFingerprint(id element) {
-    if (!element) return nil;
-
-    NSString *uuid = MCPAXNodeStringFromValue(MCPAXNodeMsgSendObject(element, @selector(uuid)));
-    BOOL didReadRemotePid = NO;
-    unsigned long long remotePid = MCPAXNodeUnsignedLongLongSelector(element, @selector(remotePid), &didReadRemotePid);
-    BOOL didReadContextId = NO;
-    unsigned long long contextId = MCPAXNodeUnsignedLongLongSelector(element, @selector(contextId), &didReadContextId);
-
-    if (uuid.length > 0 || didReadRemotePid || didReadContextId) {
-        NSMutableArray<NSString *> *parts = [NSMutableArray array];
-        if (uuid.length > 0) [parts addObject:[NSString stringWithFormat:@"uuid:%@", uuid]];
-        if (didReadRemotePid) [parts addObject:[NSString stringWithFormat:@"pid:%llu", remotePid]];
-        if (didReadContextId) [parts addObject:[NSString stringWithFormat:@"ctx:%llu", contextId]];
-        return [parts componentsJoinedByString:@"|"];
-    }
-
-    return [NSString stringWithFormat:@"%@:%p", NSStringFromClass([element class]) ?: @"NSObject", element];
-}
-
-static id MCPAXNodeFirstObjectValueForSelectors(id target, NSArray<NSString *> *selectorNames) {
-    for (NSString *selectorName in selectorNames) {
-        SEL selector = NSSelectorFromString(selectorName);
-        id value = MCPAXNodeMsgSendObject(target, selector);
-        if (value && value != NSNull.null) return value;
-    }
-    return nil;
-}
-
-static NSString *MCPAXNodeFirstStringValueForSelectors(id target, NSArray<NSString *> *selectorNames) {
-    id value = MCPAXNodeFirstObjectValueForSelectors(target, selectorNames);
-    return MCPAXNodeStringFromValue(value);
-}
-
-static NSNumber *MCPAXNodeFirstUnsignedNumberForSelectors(id target, NSArray<NSString *> *selectorNames) {
-    for (NSString *selectorName in selectorNames) {
-        BOOL didRead = NO;
-        unsigned long long value = MCPAXNodeUnsignedLongLongSelector(target, NSSelectorFromString(selectorName), &didRead);
-        if (didRead) return @(value);
-    }
-    return nil;
-}
-
-static NSArray *MCPAXNodeAccessibilityChildren(id element) {
-    id childrenValue = MCPAXNodeFirstObjectValueForSelectors(element, @[@"accessibilityElements", @"children"]);
-    return MCPAXNodeCollectionToArray(childrenValue);
 }
 
 static BOOL MCPAXNodeSubstantiveNode(NSDictionary *node) {
@@ -1828,6 +1239,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
     [self.attributeBridge performOnMainThreadSync:^{
         MCPScreenGeometry geometry = MCPGetScreenGeometry();
         CGPoint point = CGPointApplyAffineTransform(fixedPoint, CGAffineTransformInvert(geometry.interfaceToFixed));
+        AXUIElementRef hitElement = NULL;
         @try {
             if (![self.attributeBridge ensureRuntimeAvailable:&resultError]) {
                 return;
@@ -1843,7 +1255,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
                 @"parameterized_then_copyElementAtPosition" :
                 @"copyElementAtPosition";
             BOOL skipSlowContextChain = NO;
-            AXUIElementRef hitElement = [self.attributeBridge copyHitTestElementAtPoint:fixedPoint
+            hitElement = [self.attributeBridge copyHitTestElementAtPoint:fixedPoint
                                                                             expectedPid:pid
                                                                      allowParameterized:allowParameterizedHitTest
                                                                                   error:&hitError];
@@ -1920,7 +1332,6 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
                  still uses snapshot/numeric fallbacks; hit-test only needs the leaf.
                  */
                 NSDictionary *leafElement = [self serializeRemoteElementLeaf:hitElement];
-                CFRelease(hitElement);
                 if ([leafElement isKindOfClass:[NSDictionary class]]) {
                     NSMutableDictionary *node = [leafElement mutableCopy];
                     node[@"source"] = @"direct_ax_hit_test";
@@ -1976,7 +1387,6 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
                                                                         baseLabel:@"hit_element"
                                                                includeFirstElement:NO
                                                            includeVisibleCandidates:0];
-            CFRelease(hitElement);
 
             if (!serialized) {
                 resultError = @"Direct AX hit-test returned an empty element";
@@ -2018,6 +1428,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             resultError = [NSString stringWithFormat:@"AX hit-test exception: %@: %@", exception.name, exception.reason ?: @"<no reason>"];
             MCP_AX_NODE_LOG(@"Hit-test exception for PID %d: %@: %@", pid, exception.name, exception.reason ?: @"<no reason>");
         } @finally {
+            if (hitElement) CFRelease(hitElement);
             resultElement = MCPAXNodeResultInFixedCoordinates(resultElement, geometry.interfaceToFixed);
         }
     }];
@@ -2398,9 +1809,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
     NSArray<NSNumber *> *numericAttributes = @[
         @(kMCPAXNodeAttributeLabel),
         @(kMCPAXNodeAttributeFrame),
-        @(kMCPAXNodeAttributeValue),
-        @(kMCPAXNodeAttributeWindowContextId),
-        @(kMCPAXNodeAttributeWindowDisplayId)
+        @(kMCPAXNodeAttributeValue)
     ];
     NSDictionary<NSNumber *, id> *numericValues = [self.attributeBridge copyNumericAttributeMap:leafElement attributes:numericAttributes] ?: @{};
     NSDictionary<NSString *, id> *xcValues = [self.attributeBridge copyXCAttributeMap:leafElement attributeKeys:@[
@@ -2408,24 +1817,15 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
         @"isVisible",
         @"label",
         @"value",
-        @"visibleFrame",
-        @"windowContextId",
-        @"windowDisplayId"
+        @"visibleFrame"
     ]] ?: @{};
-    NSDictionary<NSString *, id> *directValues = [self.attributeBridge copyDirectAttributeMap:leafElement attributeKeys:@[
-        @"centerPoint",
-        @"focusableFrameForZoom",
-        @"userInputLabels",
-        @"visibleFrame",
-        @"windowContextId",
-        @"windowDisplayId"
-    ]] ?: @{};
+    id visible = xcValues[@"visibleFrame"] ?:
+        [self.attributeBridge copyDirectAttributeObject:leafElement attributeKey:@"visibleFrame"];
 
     CGRect rect = CGRectNull;
     for (id frameValue in @[
-        xcValues[@"visibleFrame"] ?: directValues[@"visibleFrame"] ?: NSNull.null,
-        xcValues[@"frame"] ?: numericValues[@(kMCPAXNodeAttributeFrame)] ?: NSNull.null,
-        directValues[@"focusableFrameForZoom"] ?: NSNull.null
+        visible ?: NSNull.null,
+        xcValues[@"frame"] ?: numericValues[@(kMCPAXNodeAttributeFrame)] ?: NSNull.null
     ]) {
         if (frameValue == NSNull.null) continue;
         CGRect candidate = CGRectZero;
@@ -2433,6 +1833,12 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             rect = candidate;
             break;
         }
+    }
+    if (CGRectIsNull(rect)) {
+        id zoom = [self.attributeBridge copyDirectAttributeObject:leafElement attributeKey:@"focusableFrameForZoom"];
+        CGRect candidate = CGRectZero;
+        if (MCPAXNodeCGRectFromObject(zoom, &candidate) && candidate.size.width > 0 && candidate.size.height > 0)
+            rect = candidate;
     }
     if (CGRectIsNull(rect) || CGRectIsEmpty(rect)) return nil;
 
@@ -2447,7 +1853,8 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
     NSMutableOrderedSet<NSString *> *texts = [NSMutableOrderedSet orderedSet];
     MCPAXNodeAddCompactText(texts, xcValues[@"label"]);
     MCPAXNodeAddCompactText(texts, numericValues[@(kMCPAXNodeAttributeLabel)]);
-    MCPAXNodeAddCompactText(texts, directValues[@"userInputLabels"]);
+    MCPAXNodeAddCompactText(texts, [self.attributeBridge copyDirectAttributeObject:leafElement
+                                                                      attributeKey:@"userInputLabels"]);
     MCPAXNodeAddCompactText(texts, xcValues[@"value"]);
     MCPAXNodeAddCompactText(texts, numericValues[@(kMCPAXNodeAttributeValue)]);
 
@@ -2456,17 +1863,11 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
     CGPoint tapPoint = CGPointMake(CGRectGetMidX(onScreen ? visibleRect : rect),
                                    CGRectGetMidY(onScreen ? visibleRect : rect));
     CGPoint centerPoint = CGPointZero;
-    if (MCPAXNodeCGPointFromObject(directValues[@"centerPoint"], &centerPoint) &&
+    id center = [self.attributeBridge copyDirectAttributeObject:leafElement attributeKey:@"centerPoint"];
+    if (MCPAXNodeCGPointFromObject(center, &centerPoint) &&
         CGRectContainsPoint(onScreen ? visibleRect : rect, centerPoint)) {
         tapPoint = centerPoint;
     }
-
-    NSNumber *windowContextId = MCPAXNodeNumberFromValue(numericValues[@(kMCPAXNodeAttributeWindowContextId)] ?:
-                                                        xcValues[@"windowContextId"] ?:
-                                                        directValues[@"windowContextId"]);
-    NSNumber *windowDisplayId = MCPAXNodeNumberFromValue(numericValues[@(kMCPAXNodeAttributeWindowDisplayId)] ?:
-                                                        xcValues[@"windowDisplayId"] ?:
-                                                        directValues[@"windowDisplayId"]);
 
     NSMutableDictionary *element = [NSMutableDictionary dictionary];
     element[@"type"] = texts.count > 0 ? @"control" : @"element";
@@ -2486,8 +1887,6 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
     }
     (void)pid;
     (void)bundleId;
-    (void)windowContextId;
-    (void)windowDisplayId;
     return element;
 }
 
@@ -2503,6 +1902,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
     __block NSString *resultError = nil;
 
     [self.attributeBridge performOnMainThreadSync:^{
+        AXUIElementRef appElement = NULL;
         @try {
             if (![self.attributeBridge ensureRuntimeAvailable:&resultError]) {
                 return;
@@ -2511,14 +1911,17 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             [self.attributeBridge ensureAssociationWithRemotePid:pid];
 
             NSString *appError = nil;
-            AXUIElementRef appElement = [self.attributeBridge copyApplicationElementForPid:pid error:&appError];
+            appElement = [self.attributeBridge copyApplicationElementForPid:pid error:&appError];
             if (!appElement) {
                 resultError = appError ?: [NSString stringWithFormat:@"AX create_application failed for PID %d", pid];
                 return;
             }
 
             NSInteger limit = MCPAXNodeNumericFallbackMaxElements(maxElements);
-            CGRect screenBounds = MCPAXNodeScreenBounds();
+            MCPScreenGeometry geometry = MCPGetScreenGeometry();
+            CGRect screenBounds = geometry.interfaceBounds;
+            if (CGRectIsEmpty(screenBounds)) screenBounds = MCPAXNodeScreenBounds();
+            NSHashTable *accepted = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
             NSMutableArray<NSMutableDictionary *> *elements = [NSMutableArray array];
             NSMutableOrderedSet<NSString *> *seenFingerprints = [NSMutableOrderedSet orderedSet];
             __block NSUInteger appCandidateCount = 0;
@@ -2529,7 +1932,8 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             void (^appendCompactElement)(AXUIElementRef, NSString *, NSDictionary *) =
                 ^(AXUIElementRef leafElement, NSString *source, NSDictionary *extra) {
                 if (!leafElement || elements.count >= (NSUInteger)limit) return;
-
+                id identity = (__bridge id)leafElement;
+                if ([accepted containsObject:identity]) return;
                 NSDictionary *compact = [self serializeCompactLeafElement:leafElement
                                                                        pid:pid
                                                                   bundleId:bundleId
@@ -2541,7 +1945,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
                 NSString *fingerprint = MCPAXNodeCompactElementFingerprint(compact) ?: [compact description];
                 if (fingerprint.length > 0 && [seenFingerprints containsObject:fingerprint]) return;
                 if (fingerprint.length > 0) [seenFingerprints addObject:fingerprint];
-
+                [accepted addObject:identity];
                 NSMutableDictionary *mutable = [compact mutableCopy];
                 NSString *path = [NSString stringWithFormat:@"c.%lu", (unsigned long)elements.count];
                 mutable[@"index"] = @((NSInteger)elements.count);
@@ -2597,8 +2001,9 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
 
             appendCandidateGroups(appElement, @"application", YES);
 
-            NSArray *windows = [self.attributeBridge copyNumericAttributeArray:appElement
-                                                                   attributeId:kMCPAXNodeAttributeChildren];
+            NSArray *windows = elements.count < (NSUInteger)limit
+                ? [self.attributeBridge copyNumericAttributeArray:appElement attributeId:kMCPAXNodeAttributeChildren]
+                : nil;
             for (id window in windows) {
                 if (elements.count >= (NSUInteger)limit) break;
                 if (!window || window == NSNull.null) continue;
@@ -2613,7 +2018,7 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
 
                     CGPoint point = pointValue.CGPointValue;
                     NSString *hitError = nil;
-                    CGPoint fixedSample = CGPointApplyAffineTransform(point, MCPGetScreenGeometry().interfaceToFixed);
+                    CGPoint fixedSample = CGPointApplyAffineTransform(point, geometry.interfaceToFixed);
                     AXUIElementRef hitElement = [self.attributeBridge copyHitTestElementAtPoint:fixedSample
                                                                                     expectedPid:pid
                                                                              allowParameterized:YES
@@ -2628,19 +2033,20 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
                         continue;
                     }
 
-                    sampledHitCandidateCount++;
-                    NSDictionary *extra = @{
-                        @"samplePoint": @{
-                            @"x": @((NSInteger)lrint(point.x)),
-                            @"y": @((NSInteger)lrint(point.y))
-                        }
-                    };
-                    appendCompactElement(hitElement, @"sampled.hitTest", extra);
-                    CFRelease(hitElement);
+                    @try {
+                        sampledHitCandidateCount++;
+                        NSDictionary *extra = @{
+                            @"samplePoint": @{
+                                @"x": @((NSInteger)lrint(point.x)),
+                                @"y": @((NSInteger)lrint(point.y))
+                            }
+                        };
+                        appendCompactElement(hitElement, @"sampled.hitTest", extra);
+                    } @finally {
+                        CFRelease(hitElement);
+                    }
                 }
             }
-
-            CFRelease(appElement);
 
             if (elements.count == 0) {
                 resultError = [NSString stringWithFormat:@"Compact AX crawl serialized no visible nodes (appCandidates=%lu, windows=%lu, windowCandidates=%lu, sampledHits=%lu)",
@@ -2655,7 +2061,6 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             payload[@"format"] = @"compact";
             payload[@"source"] = @"direct_ax_compact_attribute_crawl";
             payload[@"direct_ax_strategy"] = @"compact_numeric_candidate_arrays_sampled_hits";
-            MCPScreenGeometry geometry = MCPGetScreenGeometry();
             NSMutableDictionary *screen = [MCPAXNodeCompactScreenDictionary(geometry.fixedBounds) mutableCopy];
             screen[@"coordinate_space"] = @"fixed";
             screen[@"orientation"] = MCPInterfaceOrientationName(geometry.interfaceOrientation);
@@ -2681,6 +2086,8 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             resultError = [NSString stringWithFormat:@"compact AX crawl exception: %@: %@",
                            exception.name,
                            exception.reason ?: @"<no reason>"];
+        } @finally {
+            if (appElement) CFRelease(appElement);
         }
     }];
 
@@ -2700,6 +2107,17 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
         return nil;
     }
 
+    @try {
+        return [self scanApplication:appElement atPoint:point pid:pid
+                          contextId:contextId displayId:displayId error:error];
+    } @finally {
+        CFRelease(appElement);
+    }
+}
+
+- (NSDictionary *)scanApplication:(AXUIElementRef)appElement atPoint:(CGPoint)point
+                              pid:(pid_t)pid contextId:(uint32_t)contextId
+                        displayId:(uint32_t)displayId error:(NSString **)error {
     NSInteger limit = MCPAXNodeNumericFallbackMaxElements(2000);
     NSMutableOrderedSet<NSString *> *seenFingerprints = [NSMutableOrderedSet orderedSet];
     __block NSInteger serializedCandidateCount = 0;
@@ -2803,8 +2221,12 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             }
 
             sampledHitCandidateCount++;
-            NSDictionary *serialized = [self serializeRemoteElementLeaf:hitElement];
-            CFRelease(hitElement);
+            NSDictionary *serialized = nil;
+            @try {
+                serialized = [self serializeRemoteElementLeaf:hitElement];
+            } @finally {
+                CFRelease(hitElement);
+            }
             if (![serialized isKindOfClass:[NSDictionary class]]) continue;
 
             NSMutableDictionary *sampleNode = [serialized mutableCopy];
@@ -2815,8 +2237,6 @@ static NSDictionary *MCPAXNodeUserTestingSnapshotSummary(NSDictionary *snapshot)
             considerSerializedNode(sampleNode);
         }
     }
-
-    CFRelease(appElement);
 
     if (![best isKindOfClass:[NSDictionary class]]) {
         if (error) {

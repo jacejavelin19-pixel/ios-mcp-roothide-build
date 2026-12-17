@@ -130,13 +130,12 @@ static NSArray<NSString *> *MCPUITraitNames(id traitsValue) {
     return names.count > 0 ? names : nil;
 }
 
-static NSDictionary<NSString *, NSString *> *MCPUIInferredElementTypeInfo(NSDictionary *node) {
+static NSDictionary<NSString *, NSString *> *MCPUIInferredElementTypeInfo(NSDictionary *node, NSArray<NSString *> *traitNames) {
     if (![node isKindOfClass:[NSDictionary class]]) return nil;
 
     NSString *rawRole = [node[@"role"] isKindOfClass:[NSString class]] ? node[@"role"] : @"AXElement";
     NSString *snapshotElementType = [node[@"snapshot_element_type"] isKindOfClass:[NSString class]] ? node[@"snapshot_element_type"] : nil;
     NSString *primaryLabel = MCPUIPrimarySemanticLabel(node);
-    NSArray<NSString *> *traitNames = MCPUITraitNames(node[@"traits"]);
     NSArray *children = [node[@"children"] isKindOfClass:[NSArray class]] ? node[@"children"] : nil;
     NSNumber *childCount = MCPUIUnsignedNumberFromValue(node[@"child_count"]) ?: @0;
     BOOL hasChildren = children.count > 0 || childCount.integerValue > 0;
@@ -253,8 +252,8 @@ static BOOL MCPUINodeHasChildren(NSDictionary *node) {
 static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     if (![node isKindOfClass:[NSMutableDictionary class]]) return;
 
-    NSMutableArray<NSMutableDictionary *> *children = [node[@"children"] isKindOfClass:[NSArray class]] ? [node[@"children"] mutableCopy] : nil;
-    if (children.count == 0) return;
+    NSArray *children = [node[@"children"] isKindOfClass:NSArray.class] ? node[@"children"] : nil;
+    if (children.count < 2 || children.count > 6) return;
 
     NSMutableArray<NSMutableDictionary *> *shortLeafControls = [NSMutableArray array];
     BOOL hasImageChild = NO;
@@ -266,18 +265,11 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
         if ([childType isEqualToString:@"image"]) {
             hasImageChild = YES;
         }
-        if (!MCPUINodeHasChildren(childNode)) {
-            NSString *primaryLabel = MCPUIPrimarySemanticLabel(childNode);
-            if (primaryLabel.length > 0) {
-                hasTextualLeafChild = YES;
-            }
-        }
-
-        BOOL leaf = !MCPUINodeHasChildren(childNode);
+        if (MCPUINodeHasChildren(childNode)) continue;
         BOOL hittable = [childNode[@"hittable"] respondsToSelector:@selector(boolValue)] ? [childNode[@"hittable"] boolValue] : NO;
         NSString *primaryLabel = MCPUIPrimarySemanticLabel(childNode);
-        if (leaf &&
-            hittable &&
+        if (primaryLabel.length) hasTextualLeafChild = YES;
+        if (hittable &&
             [childType isEqualToString:@"control"] &&
             primaryLabel.length > 0 &&
             primaryLabel.length <= 8) {
@@ -285,7 +277,7 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
         }
     }
 
-    if (shortLeafControls.count >= 3 && children.count <= 6) {
+    if (shortLeafControls.count >= 3) {
         for (NSMutableDictionary *childNode in shortLeafControls) {
             MCPUIApplyElementType(childNode, @"tab_item", @"sibling_short_controls");
         }
@@ -294,13 +286,9 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     NSString *nodeType = [node[@"elementType"] isKindOfClass:[NSString class]] ? node[@"elementType"] : nil;
     if (([nodeType isEqualToString:@"container"] || [nodeType isEqualToString:@"group"]) &&
         hasImageChild &&
-        hasTextualLeafChild &&
-        children.count >= 2 &&
-        children.count <= 6) {
+        hasTextualLeafChild) {
         MCPUIApplyElementType(node, @"collection_item", @"child_mix_image_text");
     }
-
-    node[@"children"] = children;
 }
 
 @interface MCPUIElementSerializer ()
@@ -438,7 +426,7 @@ static void MCPUIRefineChildrenSemantics(NSMutableDictionary *node) {
     if (contextId > 0) semanticContext[@"contextId"] = @(contextId);
     if (displayId > 0) semanticContext[@"displayId"] = @(displayId);
 
-    NSDictionary<NSString *, NSString *> *typeInfo = MCPUIInferredElementTypeInfo(node);
+    NSDictionary<NSString *, NSString *> *typeInfo = MCPUIInferredElementTypeInfo(node, traitNames);
     NSString *elementType = [typeInfo[@"elementType"] isKindOfClass:[NSString class]] ? typeInfo[@"elementType"] : nil;
     NSString *rawRole = [typeInfo[@"rawRole"] isKindOfClass:[NSString class]] ? typeInfo[@"rawRole"] : nil;
     if (elementType.length > 0) {

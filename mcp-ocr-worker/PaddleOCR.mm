@@ -11,6 +11,7 @@
 #include <cmath>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <unistd.h>
 
 namespace {
@@ -29,25 +30,28 @@ std::string sha256(NSData *data) {
 // UIKit drawing flip here: it would vertically mirror the pixels fed to OpenCV.
 cv::Mat decode(NSData *data) {
     require(data.length > 0 && data.length <= 24 * 1024 * 1024, "image payload exceeds limit or is empty");
-    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    require(source != NULL, "invalid image");
-    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    using Source = std::unique_ptr<std::remove_pointer_t<CGImageSourceRef>, decltype(&CFRelease)>;
+    using Image = std::unique_ptr<std::remove_pointer_t<CGImageRef>, decltype(&CGImageRelease)>;
+    Source source(CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL), &CFRelease);
+    require(source != nullptr, "invalid image");
+    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source.get(), 0, NULL));
     size_t w = [properties[(id)kCGImagePropertyPixelWidth] unsignedIntegerValue];
     size_t h = [properties[(id)kCGImagePropertyPixelHeight] unsignedIntegerValue];
-    if (!w || !h || w > 8192 || h > 8192 || w * h > 16000000) {
-        CFRelease(source); throw std::runtime_error("image dimensions exceed 16 megapixel / 8192 edge limit");
-    }
-    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
-    CFRelease(source);
-    require(image != NULL, "image decoding failed");
+    require(w && h && w <= 8192 && h <= 8192 && w * h <= 16000000,
+            "image dimensions exceed 16 megapixel / 8192 edge limit");
+    Image image(CGImageSourceCreateImageAtIndex(source.get(), 0, NULL), &CGImageRelease);
+    source.reset();
+    require(image != nullptr, "image decoding failed");
     cv::Mat rgba((int)h, (int)w, CV_8UC4);
     CGColorSpaceRef color = CGColorSpaceCreateDeviceRGB();
+    require(color != nullptr, "color space allocation failed");
     CGContextRef ctx = CGBitmapContextCreate(rgba.data, w, h, 8, rgba.step, color,
                                   kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(color);
-    if (!ctx) { CGImageRelease(image); throw std::runtime_error("image context allocation failed"); }
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
-    CGContextRelease(ctx); CGImageRelease(image);
+    require(ctx != nullptr, "image context allocation failed");
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image.get());
+    CGContextRelease(ctx);
+    image.reset();
     cv::Mat bgr;
     cv::cvtColor(rgba, bgr, cv::COLOR_RGBA2BGR);
     return bgr;
@@ -132,14 +136,14 @@ std::vector<Quad> detect(Runtime &runtime, const cv::Mat &image) {
         auto rect = cv::minAreaRect(contours[i]);
         if (std::min(rect.size.width, rect.size.height) < 3) continue;
         Quad q = corners(rect);
-        cv::Rect bounds = cv::boundingRect(std::vector<cv::Point2f>(q.begin(), q.end())) & cv::Rect(0, 0, w, h);
+        std::vector<cv::Point2f> points(q.begin(), q.end());
+        cv::Rect bounds = cv::boundingRect(points) & cv::Rect(0, 0, w, h);
         if (bounds.empty()) continue;
         cv::Mat mask(bounds.size(), CV_8U, cv::Scalar(0));
         std::vector<cv::Point> polygon;
         for (auto p : q) polygon.emplace_back((int)floor(p.x) - bounds.x, (int)floor(p.y) - bounds.y);
         cv::fillPoly(mask, std::vector<std::vector<cv::Point>>{polygon}, cv::Scalar(1));
         if (cv::mean(probabilities(bounds), mask)[0] < .6) continue;
-        std::vector<cv::Point2f> points(q.begin(), q.end());
         double perimeter = cv::arcLength(points, true);
         if (perimeter <= 0) continue;
         double distance = std::abs(cv::contourArea(points)) * 1.5 / perimeter;
@@ -160,9 +164,9 @@ std::vector<Quad> detect(Runtime &runtime, const cv::Mat &image) {
             p.x = std::clamp(p.x * image.cols / w, 0.f, (float)image.cols - 1);
             p.y = std::clamp(p.y * image.rows / h, 0.f, (float)image.rows - 1);
         }
+        require(boxes.size() < 128, "too many text lines (limit 128); use a smaller region");
         boxes.push_back(q);
     }
-    require(boxes.size() <= 128, "too many text lines (limit 128); use a smaller region");
     // Stable strict ordering, then same-row insertion like Paddle sorted_boxes.
     std::sort(boxes.begin(), boxes.end(), [](const Quad &a, const Quad &b) {
         return a[0].y == b[0].y ? a[0].x < b[0].x : a[0].y < b[0].y;

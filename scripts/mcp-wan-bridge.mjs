@@ -90,9 +90,29 @@ try {
   }
 } catch {}
 
+let savingState = false;
+let pendingState = null;
+
+function flushPhoneState() {
+  if (savingState || pendingState === null) return;
+  const snapshot = pendingState;
+  pendingState = null;
+  savingState = true;
+  const done = () => {
+    savingState = false;
+    flushPhoneState();
+  };
+  try {
+    fs.writeFile(opts.stateFile, snapshot, "utf8", done);
+  } catch {
+    done();
+  }
+}
+
 function saveLastPhoneState() {
   try {
-    fs.writeFileSync(opts.stateFile, JSON.stringify(lastPhoneHello, null, 2) + "\n", "utf8");
+    pendingState = JSON.stringify(lastPhoneHello, null, 2) + "\n";
+    flushPhoneState();
   } catch {}
 }
 
@@ -138,16 +158,24 @@ function wakePendingWaiters() {
   }
 }
 
-function waitForReverseBridgeSocket(timeoutMs) {
+function waitForReverseBridgeSocket(timeoutMs, client) {
+  if (client.destroyed || !client.writable) return Promise.resolve(null);
   const immediate = acquireReverseBridgeSocket();
   if (immediate) return Promise.resolve(immediate);
   return new Promise((resolve) => {
-    const waiter = { resolve, timer: null };
-    waiter.timer = setTimeout(() => {
+    const waiter = { timer: null, resolve: (socket) => {
+      clearTimeout(waiter.timer);
+      client.removeListener("close", cancel);
+      resolve(socket);
+    } };
+    const cancel = () => {
       const idx = pendingWaiters.indexOf(waiter);
-      if (idx !== -1) pendingWaiters.splice(idx, 1);
-      resolve(null);
-    }, timeoutMs);
+      if (idx === -1) return;
+      pendingWaiters.splice(idx, 1);
+      waiter.resolve(null);
+    };
+    waiter.timer = setTimeout(cancel, timeoutMs);
+    client.once("close", cancel);
     pendingWaiters.push(waiter);
   });
 }
@@ -309,22 +337,55 @@ function connectDirectCandidate(candidates, index = 0) {
   });
 }
 
+function relayRequest(client, upstream, prefix, reverse) {
+  const abort = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  const startBody = () => {
+    if (client.destroyed || upstream.destroyed || !upstream.writable) return abort();
+    client.pipe(upstream);
+  };
+  client.once("error", abort);
+  upstream.once("error", abort);
+  client.once("close", () => upstream.destroy());
+  upstream.once("close", () => {
+    upstream.removeListener("drain", startBody);
+    if (!upstream.readableEnded) client.destroy();
+  });
+  try {
+    upstream.pipe(client);
+    if (reverse) upstream.write("MCP-REQ\n");
+    if (upstream.write(prefix)) startBody();
+    else upstream.once("drain", startBody);
+  } catch {
+    abort();
+  }
+}
+
 /**
  * 2. Local Host MCP HTTP Endpoint / Transparent Proxy (TCP 8090)
  */
 const httpProxyServer = net.createServer((clientSocket) => {
   clientSocket.setNoDelay(true);
-  let initialChunks = [];
+  const initialChunks = [];
+  let initialLength = 0;
+  let marker = 0;
   let headerParsed = false;
 
   const onClientData = async (chunk) => {
     if (headerParsed) return;
     initialChunks.push(chunk);
-    const combined = Buffer.concat(initialChunks);
-    const headerEnd = combined.indexOf("\r\n\r\n");
-    if (headerEnd === -1 && combined.length < 16384) {
-      return;
+    initialLength += chunk.length;
+    if (initialLength < 16384) {
+      for (const byte of chunk) {
+        marker = ((marker << 8) | byte) >>> 0;
+        if (marker === 0x0d0a0d0a) break;
+      }
+      if (marker !== 0x0d0a0d0a) return;
     }
+    const combined = initialChunks.length === 1 ? chunk : Buffer.concat(initialChunks, initialLength);
+    initialChunks.length = 0;
 
     headerParsed = true;
     clientSocket.removeListener("data", onClientData);
@@ -366,50 +427,30 @@ const httpProxyServer = net.createServer((clientSocket) => {
       const isRot = Date.now() < rotatingUntilMs;
       if (isRot) metrics.queuedDuringRotation++;
       const waitBudget = isRot ? Math.max(5000, rotatingUntilMs - Date.now()) : 1500;
-      revSocket = await waitForReverseBridgeSocket(Math.min(waitBudget, opts.rotateWaitMs));
+      revSocket = await waitForReverseBridgeSocket(Math.min(waitBudget, opts.rotateWaitMs), clientSocket);
+    }
+    if (clientSocket.destroyed || !clientSocket.writable) {
+      revSocket?.destroy();
+      return;
     }
 
     if (revSocket) {
       metrics.routedViaReverseBridge++;
-      try {
-        revSocket.write("MCP-REQ\n");
-        revSocket.write(combined);
-        clientSocket.pipe(revSocket);
-        revSocket.pipe(clientSocket);
-        clientSocket.resume();
-
-        const cleanup = () => {
-          try { clientSocket.destroy(); } catch {}
-          try { revSocket.destroy(); } catch {}
-        };
-        clientSocket.once("error", cleanup);
-        revSocket.once("error", cleanup);
-        clientSocket.once("close", cleanup);
-        revSocket.once("close", cleanup);
-        return;
-      } catch {
-        try { revSocket.destroy(); } catch {}
-      }
+      relayRequest(clientSocket, revSocket, combined, true);
+      return;
     }
 
     // Route 2: Direct multi-interface fallback (Home Wi-Fi / Tailscale / Cellular IPv6)
     try {
       const { socket: directSock } = await connectDirectCandidate(getDirectCandidates());
+      if (clientSocket.destroyed || !clientSocket.writable) {
+        directSock.destroy();
+        return;
+      }
       metrics.routedViaDirectSocket++;
-      directSock.write(combined);
-      clientSocket.pipe(directSock);
-      directSock.pipe(clientSocket);
-      clientSocket.resume();
-
-      const cleanup = () => {
-        try { clientSocket.destroy(); } catch {}
-        try { directSock.destroy(); } catch {}
-      };
-      clientSocket.once("error", cleanup);
-      directSock.once("error", cleanup);
-      clientSocket.once("close", cleanup);
-      directSock.once("close", cleanup);
+      relayRequest(clientSocket, directSock, combined, false);
     } catch (err) {
+      if (clientSocket.destroyed || !clientSocket.writable) return;
       metrics.failedRequests++;
       const errBody = JSON.stringify({
         error: "iPhone unreachable on both Cellular Reverse Bridge and Direct Wi-Fi/VPN",

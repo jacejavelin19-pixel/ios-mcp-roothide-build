@@ -172,11 +172,12 @@ static CGImageRef OCRCreateDownsampled(CGImageRef src, CGFloat maxEdge) CF_RETUR
         NSArray *requestedLanguages = languages.count ? languages : @[@"en-US"];
         // iOS 13 / revision 1 cannot recognize Chinese. Never force a newer revision.
         // Prefer Chinese+English only if THIS revision's accurate path supports both.
+        NSArray *accurateLanguages = nil;
         if (!languages.count) {
             if (@available(iOS 14.0, *)) {
                 VNRequestTextRecognitionLevel selectedLevel = request.recognitionLevel;
                 request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-                NSArray *accurateLanguages = OCRSupportedLanguages(request, nil);
+                accurateLanguages = OCRSupportedLanguages(request, nil);
                 if (OCRResolveLanguages(@[@"zh-Hans", @"en-US"], accurateLanguages))
                     requestedLanguages = @[@"zh-Hans", @"en-US"];
                 request.recognitionLevel = selectedLevel;
@@ -184,13 +185,14 @@ static CGImageRef OCRCreateDownsampled(CGImageRef src, CGFloat maxEdge) CF_RETUR
         }
         NSMutableArray *adjustments = [NSMutableArray array];
         NSError *languageError = nil;
-        NSArray *supported = OCRSupportedLanguages(request, &languageError);
+        NSArray *supported = (!fast && accurateLanguages)
+            ? accurateLanguages : OCRSupportedLanguages(request, &languageError);
         NSArray *resolved = supported ? OCRResolveLanguages(requestedLanguages, supported) : nil;
         if (supported && !resolved && fast) {
             // fast is a speed preference, not permission to switch to a Latin-only recognizer.
             request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
             languageError = nil;
-            supported = OCRSupportedLanguages(request, &languageError);
+            supported = accurateLanguages ?: OCRSupportedLanguages(request, &languageError);
             resolved = supported ? OCRResolveLanguages(requestedLanguages, supported) : nil;
             [adjustments addObject:@"fast_unsupported_languages"];
         }
@@ -254,12 +256,15 @@ static CGImageRef OCRCreateDownsampled(CGImageRef src, CGFloat maxEdge) CF_RETUR
         if (downsampled) ocrImage = downsampled;
 
         CGImagePropertyOrientation orientation = OCROrientation(geometry.interfaceOrientation);
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:ocrImage
-                                                                         orientation:orientation options:@{}];
         NSError *performError = nil;
-        BOOL ok = [handler performRequests:@[request] error:&performError];
-
-        if (downsampled) CGImageRelease(downsampled);
+        BOOL ok = NO;
+        @try {
+            VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:ocrImage
+                                                                             orientation:orientation options:@{}];
+            ok = [handler performRequests:@[request] error:&performError];
+        } @finally {
+            if (downsampled) CGImageRelease(downsampled);
+        }
         if (!ok || visionError) {
             NSString *msg = OCRErrorDescription(performError ?: visionError);
             if (error) *error = msg;

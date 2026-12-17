@@ -41,6 +41,7 @@
 
 #import <fcntl.h>
 #import <errno.h>
+#import <string.h>
 #import <math.h>
 #import <stdlib.h>
 #import <sys/utsname.h>
@@ -56,8 +57,8 @@
 #define MCP_PROTOCOL_VERSION_LATEST @"2025-11-25"
 #define MCP_PROTOCOL_VERSION_LEGACY @"2025-03-26"
 #define MCP_SERVER_NAME             @"ios-mcp"
-#define MCP_SERVER_VERSION          @"2.2.1"
-static NSString *const kMCPServerVersion = @"2.2.1";
+#define MCP_SERVER_VERSION          @"2.2.2"
+static NSString *const kMCPServerVersion = @"2.2.2";
 #define HTTP_BUF_SIZE        (1024 * 1024)
 #define MCP_MAX_CHUNK_LINE   (8 * 1024)
 #define MCP_UPLOAD_DIR       @"/var/mobile/Library/Caches/ios-mcp-uploads"
@@ -358,33 +359,24 @@ static NSRange MCPFindCRLF(NSData *data, NSUInteger offset) {
     return NSMakeRange(NSNotFound, 0);
 }
 
-static BOOL MCPParseHTTPChunkSize(NSData *lineData, unsigned long long *outSize) {
-    NSString *line = [[NSString alloc] initWithData:lineData encoding:NSASCIIStringEncoding];
-    if (line.length == 0) {
-        return NO;
+static BOOL MCPParseHTTPChunkSize(const uint8_t *line, NSUInteger length, unsigned long long *outSize) {
+    NSUInteger i = 0;
+    while (i < length && (line[i] == ' ' || line[i] == '\t')) ++i;
+    NSUInteger digits = i;
+    unsigned long long value = 0;
+    for (; i < length; ++i) {
+        unsigned c = line[i], d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        if (value > (~0ULL - d) / 16) return NO;
+        value = value * 16 + d;
     }
-
-    NSString *sizePart = [line componentsSeparatedByString:@";"].firstObject;
-    sizePart = [sizePart stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (sizePart.length == 0) {
-        return NO;
-    }
-
-    const char *sizeCString = sizePart.UTF8String;
-    if (!sizeCString || sizeCString[0] == '\0') {
-        return NO;
-    }
-
-    errno = 0;
-    char *end = NULL;
-    unsigned long long size = strtoull(sizeCString, &end, 16);
-    if (errno != 0 || end == sizeCString || (end && *end != '\0')) {
-        return NO;
-    }
-
-    if (outSize) {
-        *outSize = size;
-    }
+    if (i == digits) return NO;
+    while (i < length && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i < length && line[i] != ';') return NO;
+    if (outSize) *outSize = value;
     return YES;
 }
 
@@ -469,7 +461,6 @@ static BOOL MCPRectValuesFromDictionary(NSDictionary *rect, double *outX, double
     if (outHeight) *outHeight = height;
     return YES;
 }
-
 static BOOL MCPDirectoryExists(NSString *path) {
     if (path.length == 0) return NO;
     BOOL isDirectory = NO;
@@ -1055,7 +1046,6 @@ typedef NS_ENUM(NSUInteger, MCPServerLifecycleState) {
 };
 
 static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
-
 @interface MCPServer ()
 + (instancetype)sharedInstance;
 - (instancetype)init;
@@ -1224,6 +1214,13 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 
 #define MCP_WAN_BRIDGE_POOL_SIZE 3
 
+@interface MCPSSERegistration : NSObject
+@property (nonatomic, assign) int fd;
+@end
+
+@implementation MCPSSERegistration
+@end
+
 @implementation MCPServer {
     uint16_t _port;
     BOOL _running;
@@ -1253,7 +1250,7 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
     NSTimeInterval _wanBridgeLastConnectedAt;
     dispatch_source_t _wanBridgeTimer;
     NSObject *_sseLock;
-    NSMutableSet<NSNumber *> *_sseClientSockets;
+    NSMutableSet<MCPSSERegistration *> *_sseClientSockets;
     NSNetService *_bonjourService;
 }
 
@@ -1678,19 +1675,15 @@ static int MCPConnectOutboundSocket(NSString *host,
 - (void)handleNetworkOrWanConfigurationChange {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *newFp = [self currentWanTargetFingerprint];
-        NSMutableArray<NSNumber *> *toClose = [NSMutableArray array];
         @synchronized (self->_wanBridgeLock) {
             if ([newFp isEqualToString:self->_wanBridgeLastTargetFingerprint] && self->_wanBridgeIdleSockets.count > 0) {
                 return;
             }
             self->_wanBridgeLastTargetFingerprint = [newFp copy];
             for (NSNumber *n in self->_wanBridgeIdleSockets) {
-                [toClose addObject:n];
+                shutdown(n.intValue, SHUT_RDWR);
             }
             [self->_wanBridgeIdleSockets removeAllObjects];
-        }
-        for (NSNumber *n in toClose) {
-            shutdown(n.intValue, SHUT_RDWR);
         }
         [self maintainWanBridgePool];
     });
@@ -1747,16 +1740,32 @@ static int MCPConnectOutboundSocket(NSString *host,
     };
 }
 
+// Caller holds _wanBridgeLock. The worker alone closes the descriptor.
+- (BOOL)writeIdleControlLocked:(int)fd bytes:(const void *)bytes length:(size_t)length {
+    NSNumber *key = @(fd);
+    if (![_wanBridgeIdleSockets containsObject:key]) return NO;
+    const uint8_t *cursor = bytes;
+    while (length) {
+        ssize_t n = send(fd, cursor, length, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            [_wanBridgeIdleSockets removeObject:key];
+            shutdown(fd, SHUT_RDWR);
+            return NO;
+        }
+        cursor += n;
+        length -= (size_t)n;
+    }
+    return YES;
+}
+
 - (void)broadcastWanBridgeControlLine:(NSString *)line {
     if (!line.length) return;
     NSData *bytes = [line dataUsingEncoding:NSUTF8StringEncoding];
     if (!bytes.length) return;
-    NSArray<NSNumber *> *fds = nil;
     @synchronized (_wanBridgeLock) {
-        fds = [_wanBridgeIdleSockets allObjects];
-    }
-    for (NSNumber *n in fds) {
-        MCPWriteAllToFD(n.intValue, bytes.bytes, bytes.length);
+        for (NSNumber *n in _wanBridgeIdleSockets.allObjects)
+            [self writeIdleControlLocked:n.intValue bytes:bytes.bytes length:bytes.length];
     }
 }
 
@@ -1768,20 +1777,20 @@ static int MCPConnectOutboundSocket(NSString *host,
     NSData *bytes = [frame dataUsingEncoding:NSUTF8StringEncoding];
     if (!bytes.length) return;
 
-    NSArray<NSNumber *> *fds = nil;
-    @synchronized (_sseLock) {
-        fds = [_sseClientSockets allObjects];
-    }
-    NSMutableArray<NSNumber *> *dead = [NSMutableArray array];
-    for (NSNumber *n in fds) {
-        if (!MCPWriteAllToFD(n.intValue, bytes.bytes, bytes.length)) {
-            [dead addObject:n];
-        }
-    }
-    if (dead.count > 0) {
-        @synchronized (_sseLock) {
-            for (NSNumber *n in dead) {
-                [_sseClientSockets removeObject:n];
+    NSSet<MCPSSERegistration *> *snapshot;
+    @synchronized (_sseLock) { snapshot = [_sseClientSockets copy]; }
+    for (MCPSSERegistration *writer in snapshot) {
+        @synchronized (writer) {
+            @synchronized (_sseLock) {
+                if (![_sseClientSockets containsObject:writer]) continue;
+            }
+            if (![self writeAll:writer.fd data:bytes requestLogId:nil]) {
+                @synchronized (_sseLock) {
+                    if ([_sseClientSockets containsObject:writer]) {
+                        [_sseClientSockets removeObject:writer];
+                        shutdown(writer.fd, SHUT_RDWR);
+                    }
+                }
             }
         }
     }
@@ -1886,8 +1895,8 @@ static int MCPConnectOutboundSocket(NSString *host,
         if (prc == 0) {
             // 25s keepalive heartbeat to hold cellular CGNAT pinhole open
             static const char kPing[] = "MCP-PING\n";
-            if (!MCPWriteAllToFD(sock, kPing, sizeof(kPing) - 1)) {
-                break;
+            @synchronized (_wanBridgeLock) {
+                if (![self writeIdleControlLocked:sock bytes:kPing length:sizeof(kPing) - 1]) break;
             }
             continue;
         }
@@ -1897,6 +1906,7 @@ static int MCPConnectOutboundSocket(NSString *host,
         }
         char ch = 0;
         ssize_t n = read(sock, &ch, 1);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         if (ch == '\n') {
             lineBuf[lineLen] = '\0';
@@ -1905,7 +1915,9 @@ static int MCPConnectOutboundSocket(NSString *host,
             }
             if (strncmp(lineBuf, "MCP-PING", 8) == 0) {
                 static const char kPong[] = "MCP-PONG\n";
-                if (!MCPWriteAllToFD(sock, kPong, sizeof(kPong) - 1)) break;
+                @synchronized (_wanBridgeLock) {
+                    if (![self writeIdleControlLocked:sock bytes:kPong length:sizeof(kPong) - 1]) break;
+                }
                 lineLen = 0;
                 continue;
             } else if (strncmp(lineBuf, "MCP-PONG", 8) == 0) {
@@ -1924,6 +1936,7 @@ static int MCPConnectOutboundSocket(NSString *host,
     }
 
     @synchronized (_wanBridgeLock) {
+        handoffToHttp = handoffToHttp && [_wanBridgeIdleSockets containsObject:@(sock)];
         [_wanBridgeIdleSockets removeObject:@(sock)];
         if (handoffToHttp) {
             _wanBridgeActiveRequests++;
@@ -1935,8 +1948,9 @@ static int MCPConnectOutboundSocket(NSString *host,
 
     if (handoffToHttp) {
         @try {
-            MCPConfigureAcceptedSocket(sock);
-            [self handleClient:sock listenerPort:(self.port ?: IOSMCPConfiguredPort())];
+            if (MCPConfigureAcceptedSocket(sock)) {
+                [self handleClient:sock listenerPort:(self.port ?: IOSMCPConfiguredPort())];
+            }
         } @finally {
             @synchronized (_wanBridgeLock) {
                 if (_wanBridgeActiveRequests > 0) _wanBridgeActiveRequests--;
@@ -2026,8 +2040,8 @@ static int MCPConnectOutboundSocket(NSString *host,
         }
     });
     @synchronized (_sseLock) {
-        for (NSNumber *n in _sseClientSockets) {
-            shutdown(n.intValue, SHUT_RDWR);
+        for (MCPSSERegistration *writer in _sseClientSockets) {
+            shutdown(writer.fd, SHUT_RDWR);
         }
         [_sseClientSockets removeAllObjects];
     }
@@ -2155,7 +2169,8 @@ static int MCPConnectOutboundSocket(NSString *host,
     NSDate *requestStart = [NSDate date];
     NSString *requestLogId = MCPNextLogRequestId();
 
-    char *buffer = malloc(HTTP_BUF_SIZE);
+    size_t capacity = 8 * 1024;
+    char *buffer = malloc(capacity);
     if (!buffer) return;
 
     ssize_t totalRead = 0;
@@ -2163,13 +2178,22 @@ static int MCPConnectOutboundSocket(NSString *host,
 
     // Read until we have all headers (\r\n\r\n)
     while (totalRead < HTTP_BUF_SIZE - 1) {
-        ssize_t n = read(clientSocket, buffer + totalRead, HTTP_BUF_SIZE - 1 - totalRead);
+        if ((size_t)totalRead == capacity - 1) {
+            size_t next = MIN(capacity * 2, (size_t)HTTP_BUF_SIZE);
+            char *grown = realloc(buffer, next);
+            if (!grown) { free(buffer); return; }
+            buffer = grown;
+            capacity = next;
+        }
+        ssize_t start = totalRead > 3 ? totalRead - 3 : 0;
+        ssize_t n = read(clientSocket, buffer + totalRead, capacity - 1 - (size_t)totalRead);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         totalRead += n;
         buffer[totalRead] = '\0';
 
-        // Check for header termination
-        char *sep = strstr(buffer, "\r\n\r\n");
+        char *sep = strstr(buffer + start, "\r\n\r\n");
+        if (!sep && memchr(buffer + start, 0, (size_t)(totalRead - start))) break;
         if (sep) {
             headerEnd = sep - buffer + 4;
             break;
@@ -2212,8 +2236,16 @@ static int MCPConnectOutboundSocket(NSString *host,
         }
     }
     NSString *contentLengthHeader = headers[@"content-length"];
-    if (contentLengthHeader.length > 0) {
-        contentLength = contentLengthHeader.integerValue;
+    BOOL invalidLength = contentLengthHeader && !contentLengthHeader.length;
+    if (contentLengthHeader.length) {
+        contentLength = 0;
+        for (NSUInteger i = 0; i < contentLengthHeader.length; ++i) {
+            unichar c = [contentLengthHeader characterAtIndex:i];
+            if (c < '0' || c > '9') { invalidLength = YES; break; }
+            NSInteger digit = c - '0';
+            contentLength = contentLength > (NSIntegerMax - digit) / 10
+                ? NSIntegerMax : contentLength * 10 + digit;
+        }
     }
     NSString *transferEncoding = [headers[@"transfer-encoding"] lowercaseString] ?: @"";
     BOOL chunkedBody = [transferEncoding containsString:@"chunked"];
@@ -2270,6 +2302,12 @@ static int MCPConnectOutboundSocket(NSString *host,
         }
     }
 
+    if (invalidLength && [method isEqualToString:@"POST"] &&
+        ([basePath isEqualToString:@"/upload_file"] || (!chunkedBody && [basePath isEqualToString:@"/mcp"]))) {
+        [self sendErrorResponse:clientSocket status:400 message:@"Invalid Content-Length" requestLogId:requestLogId];
+        free(buffer);
+        return;
+    }
     // Route request
     if ([method isEqualToString:@"POST"] && [basePath isEqualToString:@"/mcp"]) {
         NSString *expect = [headers[@"expect"] lowercaseString] ?: @"";
@@ -2304,8 +2342,15 @@ static int MCPConnectOutboundSocket(NSString *host,
             return;
         }
 
-        while (bodyReceived < contentLength && totalRead < HTTP_BUF_SIZE - 1) {
-            ssize_t n = read(clientSocket, buffer + totalRead, MIN(HTTP_BUF_SIZE - 1 - totalRead, contentLength - bodyReceived));
+        size_t needed = (size_t)headerEnd + (size_t)contentLength + 1;
+        if (needed > capacity) {
+            char *grown = realloc(buffer, needed);
+            if (!grown) { free(buffer); return; }
+            buffer = grown;
+        }
+        while (bodyReceived < contentLength) {
+            ssize_t n = read(clientSocket, buffer + totalRead, (size_t)(contentLength - bodyReceived));
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             totalRead += n;
             bodyReceived += n;
@@ -2351,9 +2396,6 @@ static int MCPConnectOutboundSocket(NSString *host,
         NSString *sseHdr = @"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
         NSData *hdrBytes = [sseHdr dataUsingEncoding:NSUTF8StringEncoding];
         if ([self writeAll:clientSocket data:hdrBytes requestLogId:requestLogId]) {
-            @synchronized (_sseLock) {
-                [_sseClientSockets addObject:@(clientSocket)];
-            }
             NSDictionary *initSnap = @{
                 @"cellular": [[SystemCapabilitiesManager sharedInstance] cellularRadioSnapshotWithEgressProbe:NO],
                 @"public_tunnel": [[SystemCapabilitiesManager sharedInstance] publicTunnelStatus],
@@ -2362,24 +2404,39 @@ static int MCPConnectOutboundSocket(NSString *host,
             NSData *initJson = [NSJSONSerialization dataWithJSONObject:initSnap options:0 error:NULL];
             NSString *initFrame = [NSString stringWithFormat:@"event: connected\ndata: %@\n\n",
                                    initJson ? [[NSString alloc] initWithData:initJson encoding:NSUTF8StringEncoding] : @"{}"];
-            MCPWriteAllToFD(clientSocket, initFrame.UTF8String, strlen(initFrame.UTF8String));
-            struct pollfd pfd = {.fd = clientSocket, .events = POLLIN, .revents = 0};
-            for (int tick = 0; tick < 60 && self.isRunning; tick++) {
-                int pr = poll(&pfd, 1, 15000);
-                if (pr < 0) {
-                    if (errno == EINTR) continue;
-                    break;
+            NSData *initial = [initFrame dataUsingEncoding:NSUTF8StringEncoding];
+            if ([self writeAll:clientSocket data:initial requestLogId:requestLogId]) {
+                MCPSSERegistration *writer = [MCPSSERegistration new];
+                writer.fd = clientSocket;
+                NSData *ping = [@": keepalive\n\n" dataUsingEncoding:NSUTF8StringEncoding];
+                @try {
+                    @synchronized (_sseLock) { [_sseClientSockets addObject:writer]; }
+                    struct pollfd pfd = {.fd = clientSocket, .events = POLLIN};
+                    for (int tick = 0; tick < 60 && self.isRunning; ++tick) {
+                        int pr;
+                        do { pr = poll(&pfd, 1, 15000); } while (pr < 0 && errno == EINTR);
+                        if (pr < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) break;
+                        if (pr == 0) {
+                            @synchronized (writer) {
+                                @synchronized (_sseLock) {
+                                    if (![_sseClientSockets containsObject:writer]) break;
+                                }
+                                if (![self writeAll:clientSocket data:ping requestLogId:requestLogId]) break;
+                            }
+                            continue;
+                        }
+                        char buf[64];
+                        ssize_t n;
+                        do { n = read(clientSocket, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
+                        if (n <= 0) break;
+                    }
+                } @finally {
+                    @synchronized (writer) {
+                        @synchronized (_sseLock) {
+                            [_sseClientSockets removeObject:writer];
+                        }
+                    }
                 }
-                if (pr == 0) {
-                    static const char kPing[] = ": keepalive\n\n";
-                    if (!MCPWriteAllToFD(clientSocket, kPing, sizeof(kPing) - 1)) break;
-                    continue;
-                }
-                char tmpB[64];
-                if (read(clientSocket, tmpB, sizeof(tmpB)) <= 0) break;
-            }
-            @synchronized (_sseLock) {
-                [_sseClientSockets removeObject:@(clientSocket)];
             }
         }
     } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/health"]) {
@@ -2437,7 +2494,10 @@ static int MCPConnectOutboundSocket(NSString *host,
     while (YES) {
         NSRange lineEnd = MCPFindCRLF(encoded, offset);
         while (lineEnd.location == NSNotFound) {
-            if (encoded.length >= offset && encoded.length - offset > MCP_MAX_CHUNK_LINE) {
+            NSUInteger pending = encoded.length - offset;
+            NSUInteger scan = pending ? encoded.length - 1 : offset;
+            BOOL splitCR = pending && ((const uint8_t *)encoded.bytes)[scan] == '\r';
+            if (pending > MCP_MAX_CHUNK_LINE + (NSUInteger)splitCR) {
                 MCPSetHTTPBodyError(errorStatus, errorMessage, 400, @"Malformed chunked MCP request body");
                 return nil;
             }
@@ -2445,12 +2505,13 @@ static int MCPConnectOutboundSocket(NSString *host,
                 MCPSetHTTPBodyError(errorStatus, errorMessage, 400, @"Incomplete chunked MCP request body");
                 return nil;
             }
-            lineEnd = MCPFindCRLF(encoded, offset);
+            lineEnd = MCPFindCRLF(encoded, scan);
         }
 
-        NSData *lineData = [encoded subdataWithRange:NSMakeRange(offset, lineEnd.location - offset)];
+        NSUInteger length = lineEnd.location - offset;
         unsigned long long chunkSize = 0;
-        if (!MCPParseHTTPChunkSize(lineData, &chunkSize)) {
+        if (length > MCP_MAX_CHUNK_LINE ||
+            !MCPParseHTTPChunkSize((const uint8_t *)encoded.bytes + offset, length, &chunkSize)) {
             MCPSetHTTPBodyError(errorStatus, errorMessage, 400, @"Malformed chunked MCP request body");
             return nil;
         }
@@ -2574,12 +2635,14 @@ static int MCPConnectOutboundSocket(NSString *host,
     if (firstBytes > 0) {
         ok = MCPWriteAllToFD(fd, initialBody, (size_t)firstBytes);
         writeFailed = !ok;
-        bytesWritten += firstBytes;
-        remaining -= firstBytes;
+        if (ok) {
+            bytesWritten += firstBytes;
+            remaining -= firstBytes;
+        }
     }
 
-    char *chunk = ok ? malloc(MCP_UPLOAD_CHUNK) : NULL;
-    if (ok && !chunk) {
+    char *chunk = ok && remaining > 0 ? malloc(MCP_UPLOAD_CHUNK) : NULL;
+    if (ok && remaining > 0 && !chunk) {
         ok = NO;
         writeFailed = YES;
     }
@@ -2602,7 +2665,10 @@ static int MCPConnectOutboundSocket(NSString *host,
     }
 
     if (chunk) free(chunk);
-    close(fd);
+    if (close(fd) < 0) {
+        ok = NO;
+        writeFailed = YES;
+    }
 
     if (!ok || remaining != 0) {
         [fm removeItemAtPath:destPath error:nil];
@@ -2746,8 +2812,11 @@ static NSString *MCPQueryParameter(NSString *requestTarget, NSString *key) {
                            requestLogId:requestLogId];
 
         if (chunk && writeSucceeded) {
-            ssize_t n = 0;
-            while ((n = read(fd, chunk, MCP_UPLOAD_CHUNK)) > 0) {
+            while (sent < fileSize) {
+                size_t want = (size_t)MIN((long long)MCP_UPLOAD_CHUNK, fileSize - sent);
+                ssize_t n = read(fd, chunk, want);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { writeSucceeded = NO; break; }
                 NSData *data = [NSData dataWithBytesNoCopy:chunk length:(NSUInteger)n freeWhenDone:NO];
                 if (![self writeAll:clientSocket
                                data:data
@@ -2758,7 +2827,6 @@ static NSString *MCPQueryParameter(NSString *requestTarget, NSString *key) {
                 }
                 sent += n;
             }
-            if (n < 0) writeSucceeded = NO;
         }
     } @finally {
         if (chunk) free(chunk);
@@ -2778,20 +2846,24 @@ static NSString *MCPRedactedLogText(NSString *s) {
 
     NSString *text = [[s stringByReplacingOccurrencesOfString:@"\r" withString:@" "]
                       stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    NSArray<NSDictionary<NSString *, NSString *> *> *rules = @[
-        @{@"pattern": @"(?i)\\b[a-z][a-z0-9+.-]*://[^\\s\\\"'<>]+", @"replacement": @"<url>"},
-        @{@"pattern": @"(?i)\\b(prefs|app-prefs):[^\\s\\\"'<>]+", @"replacement": @"<url>"},
-        @{@"pattern": @"(/private)?/(var|tmp|Applications|User|Users|Library)[^\\s\\\"'<>]*", @"replacement": @"<path>"}
-    ];
-
-    for (NSDictionary<NSString *, NSString *> *rule in rules) {
-        NSError *error = nil;
-        NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:rule[@"pattern"]
-                                                                               options:0
-                                                                                 error:&error];
-        if (!regex || error) {
-            continue;
+    static NSArray<NSDictionary *> *compiled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSDictionary<NSString *, NSString *> *> *rules = @[
+            @{@"pattern": @"(?i)\\b[a-z][a-z0-9+.-]*://[^\\s\\\"'<>]+", @"replacement": @"<url>"},
+            @{@"pattern": @"(?i)\\b(prefs|app-prefs):[^\\s\\\"'<>]+", @"replacement": @"<url>"},
+            @{@"pattern": @"(/private)?/(var|tmp|Applications|User|Users|Library)[^\\s\\\"'<>]*", @"replacement": @"<path>"}
+        ];
+        NSMutableArray *entries = [NSMutableArray arrayWithCapacity:rules.count];
+        for (NSDictionary *rule in rules) {
+            NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:rule[@"pattern"]
+                                                                                options:0 error:NULL];
+            if (regex) [entries addObject:@{@"regex": regex, @"replacement": rule[@"replacement"]}];
         }
+        compiled = [entries copy];
+    });
+    for (NSDictionary *rule in compiled) {
+        NSRegularExpression *regex = rule[@"regex"];
         text = [regex stringByReplacingMatchesInString:text
                                                options:0
                                                  range:NSMakeRange(0, text.length)
@@ -3070,7 +3142,6 @@ static NSString *MCPLogId(id reqId) {
         };
     }
 }
-
 #pragma mark - MCP: initialize
 
 - (NSDictionary *)handleInitialize:(id)reqId params:(NSDictionary *)params {
@@ -6246,7 +6317,6 @@ static NSString *MCPLogId(id reqId) {
         }
     };
 }
-
 #pragma mark - Clipboard Execution
 
 - (NSDictionary *)executeGetClipboard:(id)reqId {
@@ -6552,8 +6622,8 @@ static NSString *MCPLogId(id reqId) {
     NSInteger maxElements = (NSInteger)maxElementsValue;
     NSInteger limit = (NSInteger)limitValue;
 
-    __block NSDictionary *payload;
-    __block NSString *err = nil;
+    __block NSDictionary *pendingPayload = nil;
+    __block NSString *pendingError = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     NSInteger compactMaxElements = limit > 0 ? limit : maxElements;
@@ -6561,22 +6631,30 @@ static NSString *MCPLogId(id reqId) {
                                                                    visibleOnly:visibleOnly
                                                                  clickableOnly:clickableOnly
                                                                     completion:^(NSDictionary *result, NSString *error) {
-        payload = result;
-        err = error;
+        pendingPayload = result;
+        pendingError = error;
         dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    BOOL completed = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0;
+    NSDictionary *payload = completed ? pendingPayload : nil;
+    NSString *err = completed ? pendingError : nil;
 
     if (payload) {
         NSDictionary *responsePayload = [self sanitizeUIElementsPayload:payload debug:debug];
         return [self mcpSuccess:reqId structuredContent:responsePayload];
     }
+    return [self axFailureForRequest:reqId kind:@"compact" point:nil error:err debug:debug];
+}
+
+- (NSDictionary *)axFailureForRequest:(id)reqId kind:(NSString *)kind
+                                point:(NSDictionary *)queryPoint error:(NSString *)err debug:(BOOL)debug {
     NSDictionary *frontmostInfo = [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
     NSDictionary *metadata = [frontmostInfo[@"metadata"] isKindOfClass:[NSDictionary class]] ? frontmostInfo[@"metadata"] : nil;
     NSDictionary *accessibilityState = [metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ? metadata[@"accessibilityState"] : nil;
     NSMutableDictionary *failurePayload = [NSMutableDictionary dictionary];
     failurePayload[@"ok"] = @NO;
-    failurePayload[@"queryKind"] = @"compact";
+    failurePayload[@"queryKind"] = kind;
+    if (queryPoint) failurePayload[@"queryPoint"] = queryPoint;
     failurePayload[@"error"] = err ?: @"timeout";
     if (frontmostInfo.count > 0) {
         failurePayload[@"frontmostContext"] = frontmostInfo;
@@ -6621,58 +6699,25 @@ static NSString *MCPLogId(id reqId) {
     }
 
     CGPoint point = CGPointMake(x, y);
-    __block NSDictionary *element;
-    __block NSString *err = nil;
+    __block NSDictionary *pendingElement = nil;
+    __block NSString *pendingError = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
     [[AccessibilityManager sharedInstance] getElementAtPoint:point completion:^(NSDictionary *result, NSString *error) {
-        element = result;
-        err = error;
+        pendingElement = result;
+        pendingError = error;
         dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    BOOL completed = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0;
+    NSDictionary *element = completed ? pendingElement : nil;
+    NSString *err = completed ? pendingError : nil;
 
     if (element) {
         NSDictionary *responseElement = [self sanitizeElementAtPointPayload:element debug:debug];
         return [self mcpSuccess:reqId structuredContent:responseElement];
     }
-    NSDictionary *frontmostInfo = [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
-    NSDictionary *metadata = [frontmostInfo[@"metadata"] isKindOfClass:[NSDictionary class]] ? frontmostInfo[@"metadata"] : nil;
-    NSDictionary *accessibilityState = [metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ? metadata[@"accessibilityState"] : nil;
-    NSMutableDictionary *failurePayload = [NSMutableDictionary dictionary];
-    failurePayload[@"ok"] = @NO;
-    failurePayload[@"queryKind"] = @"hit_test";
-    failurePayload[@"queryPoint"] = @{@"x": @((NSInteger)lrint(point.x)), @"y": @((NSInteger)lrint(point.y))};
-    failurePayload[@"error"] = err ?: @"timeout";
-    if (frontmostInfo.count > 0) {
-        failurePayload[@"frontmostContext"] = frontmostInfo;
-    }
-    if (accessibilityState.count > 0) {
-        failurePayload[@"accessibilityState"] = accessibilityState;
-        NSString *axRuntimeMode = [accessibilityState[@"axRuntimeMode"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"axRuntimeMode"] :
-            nil;
-        if (axRuntimeMode.length > 0) {
-            failurePayload[@"axRuntimeMode"] = axRuntimeMode;
-        }
-        NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-        NSString *registrar = [accessibilityState[@"recommendedRegistrarProcess"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"recommendedRegistrarProcess"] :
-            nil;
-        NSNumber *directRegisterLikelyInsufficient = [accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] respondsToSelector:@selector(boolValue)] ?
-            accessibilityState[@"currentProcessDirectRegisterLikelyInsufficient"] :
-            nil;
-        NSString *why = [accessibilityState[@"axRuntimeModeExplanation"] isKindOfClass:[NSString class]] ?
-            accessibilityState[@"axRuntimeModeExplanation"] :
-            ([accessibilityState[@"registrarGuidance"] isKindOfClass:[NSString class]] ? accessibilityState[@"registrarGuidance"] : nil);
-        if (axRuntimeMode.length > 0) summary[@"mode"] = axRuntimeMode;
-        if (registrar.length > 0) summary[@"registrar"] = registrar;
-        if (directRegisterLikelyInsufficient) summary[@"directRegisterLikelyInsufficient"] = @([directRegisterLikelyInsufficient boolValue]);
-        if (why.length > 0) summary[@"why"] = why;
-        if (summary.count > 0) failurePayload[@"axRuntimeSummary"] = summary;
-    }
-    NSDictionary *responsePayload = [self sanitizeAccessibilityFailurePayload:failurePayload debug:debug];
-    return [self mcpSuccess:reqId structuredContent:responsePayload isError:YES];
+    NSDictionary *queryPoint = @{@"x": @((NSInteger)lrint(point.x)), @"y": @((NSInteger)lrint(point.y))};
+    return [self axFailureForRequest:reqId kind:@"hit_test" point:queryPoint error:err debug:debug];
 }
 
 #pragma mark - OCR / Screen Description
@@ -6742,16 +6787,17 @@ static NSString *MCPLogId(id reqId) {
     }
 
     // Accessibility elements (reuse compact crawl)
-    __block NSDictionary *uiPayload = nil;
+    __block NSDictionary *pendingPayload = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:0
                                                                    visibleOnly:YES
                                                                  clickableOnly:clickableOnly
                                                                     completion:^(NSDictionary *result, NSString *error) {
-        uiPayload = result;
+        pendingPayload = result;
         dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    BOOL completed = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0;
+    NSDictionary *uiPayload = completed ? pendingPayload : nil;
 
     NSArray *elements = [uiPayload[@"elements"] isKindOfClass:[NSArray class]] ? uiPayload[@"elements"] : @[];
     NSMutableArray *outElements = [NSMutableArray array];
@@ -6797,7 +6843,6 @@ static NSString *MCPLogId(id reqId) {
     out[@"source"] = source;
     return [self mcpSuccess:reqId structuredContent:out];
 }
-
 #pragma mark - Text Input Execution
 
 - (NSDictionary *)executeInputText:(id)reqId args:(NSDictionary *)args {
@@ -7468,7 +7513,6 @@ static BOOL MCPSetSystemBrightness(CGFloat brightness) {
     }
     return [self mcpSuccess:reqId structuredContent:info];
 }
-
 static BOOL MCPParseMemoryAddress(NSString *text, uint64_t *address) {
     if (!text.length || [text hasPrefix:@"-"] || [text hasPrefix:@"+"] || [text rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) return NO;
     const char *s = text.UTF8String;
@@ -9239,13 +9283,12 @@ static BOOL MCPParseMemoryAddress(NSString *text, uint64_t *address) {
         @"\r\n",
         status, (unsigned long)jsonData.length, [self currentSessionId], [self negotiatedProtocolVersion]];
 
-    NSMutableData *responseData = [NSMutableData dataWithData:[response dataUsingEncoding:NSUTF8StringEncoding]];
-    [responseData appendData:jsonData];
-
-    BOOL ownsLargeResponseSlot = responseData.length >= MCP_LARGE_WRITE_THRESHOLD;
+    NSData *header = [response dataUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger total = header.length + jsonData.length;
+    BOOL ownsLargeResponseSlot = total >= MCP_LARGE_WRITE_THRESHOLD;
     if (ownsLargeResponseSlot &&
         ![self tryAcquireLargeResponseSlotForSocket:socket
-                                              bytes:responseData.length
+                                              bytes:total
                                        requestLogId:requestLogId]) {
         [self sendErrorResponse:socket
                           status:503
@@ -9254,15 +9297,19 @@ static BOOL MCPParseMemoryAddress(NSString *text, uint64_t *address) {
         return;
     }
 
-    if (requestLogId.length > 0) {
-        [MCPLogger log:@"http_response req=%@ sock=%d status=%d contentType=application/json bytes=%lu",
-         requestLogId,
-         socket,
-         status,
-         (unsigned long)responseData.length];
-    }
     @try {
-        [self writeAll:socket data:responseData requestLogId:requestLogId];
+        if (requestLogId.length > 0) {
+            [MCPLogger log:@"http_response req=%@ sock=%d status=%d contentType=application/json bytes=%lu",
+             requestLogId, socket, status, (unsigned long)total];
+        }
+        if (ownsLargeResponseSlot) {
+            if ([self writeAll:socket data:header requestLogId:requestLogId])
+                [self writeAll:socket data:jsonData requestLogId:requestLogId];
+        } else {
+            NSMutableData *packet = [header mutableCopy];
+            [packet appendData:jsonData];
+            [self writeAll:socket data:packet requestLogId:requestLogId];
+        }
     } @finally {
         if (ownsLargeResponseSlot) {
             [self releaseLargeResponseSlot];
@@ -9373,7 +9420,7 @@ noProgressTimeout:(NSTimeInterval)timeout
     NSUInteger remaining = data.length;
     NSUInteger offset = 0;
     NSTimeInterval effectiveTimeout = MAX(0.1, timeout);
-    CFAbsoluteTime progressDeadline = CFAbsoluteTimeGetCurrent() + effectiveTimeout;
+    NSTimeInterval progressDeadline = NSProcessInfo.processInfo.systemUptime + effectiveTimeout;
 
     while (remaining > 0) {
         ssize_t written = send(socket,
@@ -9383,16 +9430,14 @@ noProgressTimeout:(NSTimeInterval)timeout
         if (written > 0) {
             offset += written;
             remaining -= written;
-            progressDeadline = CFAbsoluteTimeGetCurrent() + effectiveTimeout;
+            progressDeadline = NSProcessInfo.processInfo.systemUptime + effectiveTimeout;
             continue;
         }
 
-        if (written < 0 && errno == EINTR) {
-            continue;
-        }
-
-        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            NSTimeInterval waitSeconds = progressDeadline - CFAbsoluteTimeGetCurrent();
+        if (written < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int sendError = errno;
+            NSTimeInterval waitSeconds = progressDeadline - NSProcessInfo.processInfo.systemUptime;
+            if (sendError == EINTR && waitSeconds > 0) continue;
             if (waitSeconds <= 0) {
                 [MCPLogger log:@"socket_write_failed req=%@ sock=%d errno=%d error=%s remainingBytes=%lu",
                  requestLogId ?: @"-",

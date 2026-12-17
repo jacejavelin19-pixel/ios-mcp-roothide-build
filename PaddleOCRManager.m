@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <math.h>
+#include <stdint.h>
 
 // SpringBoard may have closed standard descriptors. Keep spawn source FDs away
 // from 0/1/2 so subsequent close actions cannot close the remapped child stdio.
@@ -34,6 +35,7 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
     NSMutableData *_diagnostics;
     int _exitStatus;
     BOOL _proxiedWorker;
+    uint64_t _workerGeneration;
 }
 + (instancetype)sharedInstance {
     static PaddleOCRManager *instance;
@@ -47,9 +49,12 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
 }
 - (void)drainDiagnostics {
     if (_stderrFD < 0) return;
-    uint8_t bytes[1024]; ssize_t n;
-    while ((n = read(_stderrFD, bytes, sizeof(bytes))) > 0) {
-        [_diagnostics appendBytes:bytes length:n];
+    uint8_t bytes[1024];
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        ssize_t n = read(_stderrFD, bytes, sizeof(bytes));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        [_diagnostics appendBytes:bytes length:(NSUInteger)n];
         if (_diagnostics.length > 4096) [_diagnostics replaceBytesInRange:NSMakeRange(0, _diagnostics.length - 4096) withBytes:NULL length:0];
     }
 }
@@ -72,6 +77,26 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
     [self drainDiagnostics];
     if (_stderrFD >= 0) { close(_stderrFD); _stderrFD = -1; }
 }
+- (void)scheduleExitCheck:(uint64_t)generation {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 65LL * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self->_gate lock];
+        @try {
+            if (generation != self->_workerGeneration || self->_proxiedWorker || self->_pid <= 0) return;
+            pid_t result;
+            do { result = waitpid(self->_pid, &self->_exitStatus, WNOHANG); }
+            while (result < 0 && errno == EINTR);
+            if (result == self->_pid || (result < 0 && errno == ECHILD)) {
+                self->_pid = -1;
+                [self stopWorker];
+            } else {
+                [self scheduleExitCheck:generation];
+            }
+        } @finally {
+            [self->_gate unlock];
+        }
+    });
+}
 - (BOOL)startProxiedWorker:(NSString **)error {
     int sock = MCPConnectHelperDaemon();
     if (sock < 0) {
@@ -79,8 +104,15 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
         return NO;
     }
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int yes = 1;
+    if (setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) < 0 ||
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0 ||
+        fcntl(sock, F_SETFD, FD_CLOEXEC) < 0) {
+        close(sock);
+        if (error) *error = @"PaddleOCR: helper socket setup failed";
+        return NO;
+    }
 
     uint32_t magic = htonl(0x4F435231U);
     const uint8_t *mp = (const uint8_t *)&magic;
@@ -113,16 +145,18 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
     }
 
     uint32_t workerPid = ntohl(netPid);
-    if (workerPid == 0) {
+    if (workerPid == 0 || workerPid > INT32_MAX) {
         close(sock);
         if (error) *error = @"PaddleOCR: mcp-helperd failed to launch mcp-ocr-worker";
         return NO;
     }
 
-    int yes = 1;
-    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-    fcntl(sock, F_SETFL, O_NONBLOCK);
-    fcntl(sock, F_SETFD, FD_CLOEXEC);
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(sock);
+        if (error) *error = @"PaddleOCR: helper socket mode failed";
+        return NO;
+    }
 
     _pid = (pid_t)workerPid;
     _fd = sock;
@@ -136,7 +170,8 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
         if (_proxiedWorker) {
             if (_fd >= 0) {
                 struct pollfd p = {_fd, POLLIN, 0};
-                int pr = poll(&p, 1, 0);
+                int pr;
+                do { pr = poll(&p, 1, 0); } while (pr < 0 && errno == EINTR);
                 if (pr >= 0 && !(p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
                     return YES;
                 }
@@ -167,25 +202,39 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
         if (error) *error = @"PaddleOCR: could not reserve worker IPC descriptors";
         return NO;
     }
-    fcntl(diagnostics[0], F_SETFL, O_NONBLOCK);
-    fcntl(diagnostics[0], F_SETFD, FD_CLOEXEC); fcntl(diagnostics[1], F_SETFD, FD_CLOEXEC);
     _diagnostics = [NSMutableData data]; _exitStatus = 0;
     int yes = 1;
-    setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-    fcntl(pair[0], F_SETFL, O_NONBLOCK);
-    fcntl(pair[0], F_SETFD, FD_CLOEXEC); fcntl(pair[1], F_SETFD, FD_CLOEXEC);
+    if (fcntl(diagnostics[0], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(diagnostics[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(diagnostics[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) < 0 ||
+        fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(pair[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pair[0]); close(pair[1]); close(diagnostics[0]); close(diagnostics[1]);
+        if (error) *error = @"PaddleOCR: worker descriptor setup failed";
+        return NO;
+    }
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, diagnostics[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, diagnostics[0]);
-    posix_spawn_file_actions_addclose(&actions, diagnostics[1]);
-    posix_spawn_file_actions_addclose(&actions, pair[0]);
-    posix_spawn_file_actions_addclose(&actions, pair[1]);
     posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    int setup = posix_spawn_file_actions_init(&actions);
+    BOOL haveActions = (setup == 0);
+    if (!setup) setup = posix_spawnattr_init(&attr);
+    BOOL haveAttr = (setup == 0);
+    if (!setup) setup = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (!setup) setup = posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO);
+    if (!setup) setup = posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
+    if (!setup) setup = posix_spawn_file_actions_adddup2(&actions, diagnostics[1], STDERR_FILENO);
+    int originals[] = {diagnostics[0], diagnostics[1], pair[0], pair[1]};
+    for (int i = 0; i < 4 && !setup; ++i)
+        setup = posix_spawn_file_actions_addclose(&actions, originals[i]);
+    if (setup) {
+        if (haveAttr) posix_spawnattr_destroy(&attr);
+        if (haveActions) posix_spawn_file_actions_destroy(&actions);
+        for (int i = 0; i < 4; ++i) close(originals[i]);
+        if (error) *error = [NSString stringWithFormat:@"PaddleOCR: spawn setup failed: %s", strerror(setup)];
+        return NO;
+    }
     char *argv[] = {(char *)path.fileSystemRepresentation, "--resources", (char *)resources.fileSystemRepresentation, NULL};
     // Do not carry tweak injection into the inference subprocess.
     char *env[] = {"PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", NULL};
@@ -204,6 +253,7 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
     _fd = pair[0];
     _stderrFD = diagnostics[0];
     _proxiedWorker = NO;
+    [self scheduleExitCheck:++_workerGeneration];
     [MCPLogger log:@"[OCR] engine=paddleocr worker_started pid=%d provider=CPUExecutionProvider", _pid];
     return YES;
 }
@@ -279,18 +329,30 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
         if (geometry.interfaceOrientation == UIInterfaceOrientationLandscapeLeft) orientation = 8;
         else if (geometry.interfaceOrientation == UIInterfaceOrientationLandscapeRight) orientation = 6;
         else if (geometry.interfaceOrientation == UIInterfaceOrientationPortraitUpsideDown) orientation = 3;
-        NSData *png = UIImagePNGRepresentation(image);
-        if (!png || png.length > 24 * 1024 * 1024) { if (error) *error = @"PaddleOCR: image encoding failed or exceeds 24 MB"; return nil; }
-        NSDictionary *payload = @{@"image": [png base64EncodedStringWithOptions:0], @"orientation": @(orientation),
-            @"min_confidence": @(minConfidence), @"roi": @[@(oriented.origin.x / W), @(oriented.origin.y / H),
-            @(oriented.size.width / W), @(oriented.size.height / H)]};
-        NSData *data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if ([context shouldStop]) {
+            if (error) *error = @"PaddleOCR: request cancelled or timed out";
+            return nil;
+        }
+        NSData *data = nil;
+        @autoreleasepool {
+            NSData *png = UIImagePNGRepresentation(image);
+            if (!png || png.length > 24 * 1024 * 1024) { if (error) *error = @"PaddleOCR: image encoding failed or exceeds 24 MB"; return nil; }
+            NSDictionary *payload = @{@"image": [png base64EncodedStringWithOptions:0], @"orientation": @(orientation),
+                @"min_confidence": @(minConfidence), @"roi": @[@(oriented.origin.x / W), @(oriented.origin.y / H),
+                @(oriented.size.width / W), @(oriented.size.height / H)]};
+            data = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        }
         if (!data || data.length > 32 * 1024 * 1024) { if (error) *error = @"PaddleOCR: request payload too large"; return nil; }
+        if ([context shouldStop]) {
+            if (error) *error = @"PaddleOCR: request cancelled or timed out";
+            return nil;
+        }
         if (![self startWorker:error]) return nil;
         uint32_t length = htonl((uint32_t)data.length), responseLength = 0;
         BOOL ok = [self transfer:&length length:4 writing:YES context:context] &&
-                  [self transfer:(void *)data.bytes length:data.length writing:YES context:context] &&
-                  [self transfer:&responseLength length:4 writing:NO context:context];
+                  [self transfer:(void *)data.bytes length:data.length writing:YES context:context];
+        data = nil;
+        ok = ok && [self transfer:&responseLength length:4 writing:NO context:context];
         responseLength = ntohl(responseLength);
         NSMutableData *response = nil;
         if (ok && responseLength > 0 && responseLength <= 1024 * 1024) {
@@ -314,9 +376,27 @@ static BOOL MCPKeepFDAboveStdio(int *fd) {
         [self drainDiagnostics];
         [_diagnostics setLength:0];
         NSMutableArray *texts = [NSMutableArray array];
-        for (NSDictionary *item in result[@"texts"]) {
-            NSArray *b = item[@"box"];
-            if (![b isKindOfClass:NSArray.class] || b.count != 4) { [self stopWorker]; if (error) *error = @"PaddleOCR: malformed box"; return nil; }
+        for (id item in result[@"texts"]) {
+            BOOL valid = [item isKindOfClass:NSDictionary.class] &&
+                [item[@"text"] isKindOfClass:NSString.class];
+            NSArray *b = valid ? item[@"box"] : nil;
+            id score = valid ? item[@"confidence"] : nil;
+            valid = [b isKindOfClass:NSArray.class] && b.count == 4 &&
+                [score isKindOfClass:NSNumber.class] &&
+                CFGetTypeID((__bridge CFTypeRef)score) != CFBooleanGetTypeID() &&
+                isfinite([score doubleValue]) && [score doubleValue] >= 0 && [score doubleValue] <= 1.001;
+            for (NSUInteger i = 0; valid && i < 4; ++i) {
+                id value = b[i];
+                valid = [value isKindOfClass:NSNumber.class] &&
+                    CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() &&
+                    isfinite([value doubleValue]) && [value doubleValue] >= 0 && [value doubleValue] <= 1.000001;
+            }
+            if (!valid || [b[0] doubleValue] + [b[2] doubleValue] > 1.000001 ||
+                [b[1] doubleValue] + [b[3] doubleValue] > 1.000001) {
+                [self stopWorker];
+                if (error) *error = @"PaddleOCR: malformed box";
+                return nil;
+            }
             CGRect rect = CGRectApplyAffineTransform(CGRectMake([b[0] doubleValue] * W, [b[1] doubleValue] * H,
                                          [b[2] doubleValue] * W, [b[3] doubleValue] * H), geometry.interfaceToFixed);
             rect = CGRectIntersection(rect, fixedRegion);

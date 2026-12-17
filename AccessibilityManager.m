@@ -209,11 +209,11 @@ typedef struct {
     MCPAXSVoiceOverTouchUsageConfirmedFunc voiceOverTouchUsageConfirmed;
     MCPAXSVoiceOverTouchSetUsageConfirmedFunc voiceOverTouchSetUsageConfirmed;
     MCPAXDevicePrimeDisplayManagerFunc devicePrimeDisplayManager;
-    __unsafe_unretained NSString *libAccessibilitySource;
-    __unsafe_unretained NSString *accessibilityUtilitiesSource;
 } MCPAXVoiceOverWorkspaceRuntime;
 
 static MCPAXVoiceOverWorkspaceRuntime sMCPAXVoiceOverWorkspaceRuntime;
+static NSString *sMCPLibAccessibilitySource;
+static NSString *sMCPAccessibilityUtilitiesSource;
 
 static BOOL MCPAXEnsureAccessibilityUIFrameworkLoaded(void) {
     if (NSClassFromString(@"AXUIClient")) {
@@ -295,7 +295,7 @@ static MCPAXVoiceOverWorkspaceRuntime *MCPAXResolveVoiceOverWorkspaceRuntime(voi
         }
         if (!foundAny) return NO;
         sMCPAXVoiceOverWorkspaceRuntime.libAccessibilityHandle = handle;
-        sMCPAXVoiceOverWorkspaceRuntime.libAccessibilitySource = label;
+        sMCPLibAccessibilitySource = label;
         return YES;
     };
 
@@ -308,7 +308,7 @@ static MCPAXVoiceOverWorkspaceRuntime *MCPAXResolveVoiceOverWorkspaceRuntime(voi
         }
         sMCPAXVoiceOverWorkspaceRuntime.accessibilityUtilitiesHandle = handle;
         sMCPAXVoiceOverWorkspaceRuntime.devicePrimeDisplayManager = devicePrimeDisplayManager;
-        sMCPAXVoiceOverWorkspaceRuntime.accessibilityUtilitiesSource = label;
+        sMCPAccessibilityUtilitiesSource = label;
         return YES;
     };
 
@@ -458,11 +458,11 @@ static NSDictionary *MCPAXCurrentProcessAXUIClientStatus(void) {
     status[@"hasAXUIClientConnectionClass"] = @(NSClassFromString(@"AXUIClientConnection") != Nil);
     status[@"workspaceRuntimeResolved"] = @(MCPAXResolveVoiceOverWorkspaceRuntime() != NULL);
     status[@"didPrimeDisplayManager"] = @(gMCPAXCurrentProcessDidPrimeDisplayManager);
-    if (sMCPAXVoiceOverWorkspaceRuntime.libAccessibilitySource.length > 0) {
-        status[@"libAccessibilitySource"] = sMCPAXVoiceOverWorkspaceRuntime.libAccessibilitySource;
+    if (sMCPLibAccessibilitySource.length > 0) {
+        status[@"libAccessibilitySource"] = sMCPLibAccessibilitySource;
     }
-    if (sMCPAXVoiceOverWorkspaceRuntime.accessibilityUtilitiesSource.length > 0) {
-        status[@"accessibilityUtilitiesSource"] = sMCPAXVoiceOverWorkspaceRuntime.accessibilityUtilitiesSource;
+    if (sMCPAccessibilityUtilitiesSource.length > 0) {
+        status[@"accessibilityUtilitiesSource"] = sMCPAccessibilityUtilitiesSource;
     }
     status[@"canReadApplicationAccessibilityEnabled"] = @(sMCPAXVoiceOverWorkspaceRuntime.applicationAccessibilityEnabled != NULL);
     status[@"canWriteApplicationAccessibilityEnabled"] = @(sMCPAXVoiceOverWorkspaceRuntime.applicationAccessibilitySetEnabled != NULL);

@@ -2,6 +2,8 @@
 #import <Foundation/Foundation.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <fcntl.h>
+#include <cerrno>
 #include <signal.h>
 #include <unistd.h>
 #include <mach/mach.h>
@@ -11,15 +13,21 @@
 
 static bool transfer(int fd, void *bytes, size_t length, bool writing) {
     auto *p = (uint8_t *)bytes;
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now() + std::chrono::seconds(60);
     while (length) {
         pollfd f{fd, (short)(writing ? POLLOUT : POLLIN), 0};
-        int ready;
-        do { ready = poll(&f, 1, 60000); } while (ready < 0 && errno == EINTR);
-        if (ready <= 0) return false; // Idle shutdown releases both model sessions.
+        const auto left = deadline - Clock::now();
+        if (left <= Clock::duration::zero()) return false;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(left).count() + 1;
+        int ready = poll(&f, 1, static_cast<int>(ms));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || (f.revents & POLLNVAL)) return false;
         ssize_t n = writing ? write(fd, p, length) : read(fd, p, length);
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         if (n <= 0) return false;
         p += n; length -= n;
+        deadline = Clock::now() + std::chrono::seconds(60);
     }
     return true;
 }
@@ -27,6 +35,10 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         if (argc != 3 || strcmp(argv[1], "--resources")) return 64;
+        for (int fd = STDIN_FILENO; fd <= STDOUT_FILENO; ++fd) {
+            int flags = fcntl(fd, F_GETFL, 0);
+            if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return 65;
+        }
         NSString *resources = @(argv[2]);
         // Bounds peak physical footprint even if an allocator/operator misbehaves.
         std::thread([] {

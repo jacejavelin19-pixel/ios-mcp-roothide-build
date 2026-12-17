@@ -1654,8 +1654,8 @@ static NSDictionary *MCPAXBridgeSnapshotValueSummary(id value) {
     return CFBridgingRelease(value);
 }
 
-- (NSDictionary<NSString *, id> * _Nullable)copyAttributeMap:(AXUIElementRef)element
-                                                   attributes:(NSArray<NSString *> *)attributes {
+static NSMutableDictionary *MCPAXBridgeBatchMap(AXUIElementRef element, NSArray *attributes, NSArray *keys) {
+    if (keys.count != attributes.count) return nil;
     if (!element || attributes.count == 0 || !sMCPAXBridgeRuntime.copyMultipleAttributeValues) return nil;
 
     MCPAXBridgeSetRequestingClientForAutomation();
@@ -1666,18 +1666,21 @@ static NSDictionary *MCPAXBridgeSnapshotValueSummary(id value) {
                                                                     0,
                                                                     &values);
     if (error != kAXErrorSuccess || !values) return nil;
-
     NSArray *valueArray = CFBridgingRelease(values);
-    if (![valueArray isKindOfClass:[NSArray class]]) return nil;
-
-    NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
-    NSInteger count = MIN(attributes.count, valueArray.count);
-    for (NSInteger idx = 0; idx < count; idx++) {
+    if (![valueArray isKindOfClass:NSArray.class]) return nil;
+    NSUInteger count = MIN(keys.count, valueArray.count);
+    NSMutableDictionary *result = [NSMutableDictionary dictionaryWithCapacity:count];
+    for (NSUInteger idx = 0; idx < count; idx++) {
         id value = valueArray[idx];
         if (!value || value == NSNull.null) continue;
-        result[attributes[idx]] = value;
+        result[keys[idx]] = value;
     }
     return result;
+}
+
+- (NSDictionary<NSString *, id> * _Nullable)copyAttributeMap:(AXUIElementRef)element
+                                                   attributes:(NSArray<NSString *> *)attributes {
+    return MCPAXBridgeBatchMap(element, attributes, attributes);
 }
 
 - (NSDictionary<NSString *, id> * _Nullable)copyXCAttributeMap:(AXUIElementRef)element
@@ -1696,30 +1699,12 @@ static NSDictionary *MCPAXBridgeSnapshotValueSummary(id value) {
     }
     if (resolvedKeys.count == 0) return nil;
 
-    NSMutableDictionary<NSString *, id> *result = [NSMutableDictionary dictionary];
-    if (sMCPAXBridgeRuntime.copyMultipleAttributeValues) {
-        CFArrayRef values = NULL;
-        AXError error = sMCPAXBridgeRuntime.copyMultipleAttributeValues(element,
-                                                                        (__bridge CFArrayRef)resolvedAttributes,
-                                                                        0,
-                                                                        &values);
-        if (error == kAXErrorSuccess && values) {
-            NSArray *valueArray = CFBridgingRelease(values);
-            if ([valueArray isKindOfClass:[NSArray class]]) {
-                NSInteger count = MIN(resolvedKeys.count, valueArray.count);
-                for (NSInteger idx = 0; idx < count; idx++) {
-                    id value = valueArray[idx];
-                    if (!value || value == NSNull.null) continue;
-                    result[resolvedKeys[idx]] = value;
-                }
-            }
-        }
-    }
-
-    for (NSString *attributeKey in resolvedKeys) {
+    NSMutableDictionary *result = MCPAXBridgeBatchMap(element, resolvedAttributes, resolvedKeys)
+        ?: [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < resolvedKeys.count; ++i) {
+        NSString *attributeKey = resolvedKeys[i];
         if (result[attributeKey]) continue;
-        CFStringRef attribute = MCPAXBridgeXCAttributeRefForKey(attributeKey);
-        if (!attribute) continue;
+        CFStringRef attribute = (__bridge CFStringRef)resolvedAttributes[i];
         id value = [self copyAttributeObject:element attribute:attribute];
         if (!value || value == NSNull.null) continue;
         result[attributeKey] = value;
@@ -1840,28 +1825,7 @@ static NSDictionary *MCPAXBridgeSnapshotValueSummary(id value) {
 
 - (NSDictionary<NSNumber *, id> * _Nullable)copyNumericAttributeMap:(AXUIElementRef)element
                                                          attributes:(NSArray<NSNumber *> *)attributes {
-    if (!element || attributes.count == 0 || !sMCPAXBridgeRuntime.copyMultipleAttributeValues) return nil;
-
-    MCPAXBridgeSetRequestingClientForAutomation();
-
-    CFArrayRef values = NULL;
-    AXError error = sMCPAXBridgeRuntime.copyMultipleAttributeValues(element,
-                                                                    (__bridge CFArrayRef)attributes,
-                                                                    0,
-                                                                    &values);
-    if (error != kAXErrorSuccess || !values) return nil;
-
-    NSArray *valueArray = CFBridgingRelease(values);
-    if (![valueArray isKindOfClass:[NSArray class]]) return nil;
-
-    NSMutableDictionary<NSNumber *, id> *result = [NSMutableDictionary dictionary];
-    NSInteger count = MIN(attributes.count, valueArray.count);
-    for (NSInteger idx = 0; idx < count; idx++) {
-        id value = valueArray[idx];
-        if (!value || value == NSNull.null) continue;
-        result[attributes[idx]] = value;
-    }
-    return result;
+    return MCPAXBridgeBatchMap(element, attributes, attributes);
 }
 
 - (NSArray * _Nullable)copyNumericAttributeArray:(AXUIElementRef)element

@@ -16,8 +16,6 @@
 }
 
 static BOOL MCPStreamWriteAll(int fd, const void *buf, size_t len) {
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     const uint8_t *p = (const uint8_t *)buf;
     size_t rem = len;
     while (rem > 0) {
@@ -35,6 +33,8 @@ static BOOL MCPStreamWriteAll(int fd, const void *buf, size_t len) {
                     quality:(CGFloat)quality
                   maxFrames:(NSInteger)maxFrames {
     if (clientSocket < 0) return;
+    int one = 1;
+    if (setsockopt(clientSocket, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) return;
     NSInteger clampedFPS = MAX(1, MIN(fps > 0 ? fps : 15, 60));
     CGFloat clampedQuality = (quality > 0.05 && quality <= 1.0) ? quality : 0.65;
     NSInteger limitFrames = maxFrames > 0 ? maxFrames : 1800;
@@ -50,10 +50,10 @@ static BOOL MCPStreamWriteAll(int fd, const void *buf, size_t len) {
         return;
     }
 
-    useconds_t frameIntervalUs = (useconds_t)(1000000.0 / (double)clampedFPS);
+    NSTimeInterval interval = 1.0 / clampedFPS;
     for (NSInteger i = 0; i < limitFrames; i++) {
+        NSTimeInterval next = NSProcessInfo.processInfo.systemUptime + interval;
         @autoreleasepool {
-            CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
             UIImage *img = [[ScreenManager sharedInstance] captureScreenImage];
             NSData *jpeg = img ? UIImageJPEGRepresentation(img, clampedQuality) : nil;
             if (!jpeg.length) {
@@ -76,12 +76,9 @@ static BOOL MCPStreamWriteAll(int fd, const void *buf, size_t len) {
                 !MCPStreamWriteAll(clientSocket, "\r\n", 2)) {
                 break;
             }
-
-            CFAbsoluteTime elapsedUs = (CFAbsoluteTimeGetCurrent() - t0) * 1000000.0;
-            if ((double)frameIntervalUs > elapsedUs) {
-                usleep((useconds_t)((double)frameIntervalUs - elapsedUs));
-            }
         }
+        NSTimeInterval delay = next - NSProcessInfo.processInfo.systemUptime;
+        if (i + 1 < limitFrames && delay > 0) [NSThread sleepForTimeInterval:delay];
     }
 }
 
@@ -91,29 +88,36 @@ static BOOL MCPStreamWriteAll(int fd, const void *buf, size_t len) {
     NSInteger count = MAX(1, MIN(frameCount > 0 ? frameCount : 3, 15));
     NSInteger clampedFPS = MAX(1, MIN(fps > 0 ? fps : 15, 60));
     CGFloat clampedQuality = (quality > 0.05 && quality <= 1.0) ? quality : 0.65;
-    useconds_t intervalUs = (useconds_t)(1000000.0 / (double)clampedFPS);
+    NSTimeInterval interval = 1.0 / clampedFPS;
 
     NSMutableArray *frames = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
     for (NSInteger i = 0; i < count; i++) {
+        NSTimeInterval next = NSProcessInfo.processInfo.systemUptime + interval;
         @autoreleasepool {
             CFAbsoluteTime ts = CFAbsoluteTimeGetCurrent();
             UIImage *img = [[ScreenManager sharedInstance] captureScreenImage];
             NSData *jpeg = img ? UIImageJPEGRepresentation(img, clampedQuality) : nil;
             NSString *b64 = jpeg ? [jpeg base64EncodedStringWithOptions:0] : nil;
+            NSUInteger bytes = jpeg.length;
             if (!b64.length) {
                 NSDictionary *payload = [[ScreenManager sharedInstance] takeScreenshotPayload];
                 b64 = payload[@"data"];
+                if (b64.length >= 4 && b64.length % 4 == 0) {
+                    NSUInteger padding = [b64 hasSuffix:@"=="] ? 2 : ([b64 hasSuffix:@"="] ? 1 : 0);
+                    bytes = b64.length / 4 * 3 - padding;
+                }
             }
             if (b64.length) {
                 [frames addObject:@{
                     @"index": @(i),
                     @"ts": @(ts),
-                    @"bytes": @(jpeg.length),
+                    @"bytes": @(bytes),
                     @"jpeg_base64": b64
                 }];
             }
-            if (i + 1 < count) usleep(intervalUs);
         }
+        NSTimeInterval delay = next - NSProcessInfo.processInfo.systemUptime;
+        if (i + 1 < count && delay > 0) [NSThread sleepForTimeInterval:delay];
     }
     return @{
         @"fps": @(clampedFPS),
