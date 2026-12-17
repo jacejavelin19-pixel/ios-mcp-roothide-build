@@ -8,6 +8,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import select
 import shlex
 import shutil
@@ -36,32 +37,69 @@ def payload(image, orientation=1, roi=(0, 0, 1, 1), confidence=.3):
 
 class Worker:
     def __init__(self, command, resources):
-        self.p = subprocess.Popen([*shlex.split(command), '--resources', resources], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.p = subprocess.Popen([*shlex.split(command), '--resources', resources], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        try:
+            for stream in (self.p.stdin, self.p.stdout):
+                os.set_blocking(stream.fileno(), False)
+        except BaseException:
+            self.close()
+            raise
 
     def call(self, request):
         data = json.dumps(request).encode()
-        self.p.stdin.write(struct.pack('!I', len(data)) + data)
-        self.p.stdin.flush()
+        deadline = time.monotonic() + 40
+
+        def ready(stream, writing=False):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError('worker timeout')
+            r, w, _ = select.select([] if writing else [stream], [stream] if writing else [], [], left)
+            if not (r or w):
+                raise TimeoutError('worker timeout')
+
+        packet = memoryview(struct.pack('!I', len(data)) + data)
+        while packet:
+            ready(self.p.stdin, True)
+            try:
+                count = os.write(self.p.stdin.fileno(), packet)
+            except BlockingIOError:
+                continue
+            if not count:
+                raise BrokenPipeError('worker stopped reading')
+            packet = packet[count:]
+
         def read(n):
             out = bytearray()
-            deadline = time.monotonic() + 40
             while len(out) < n:
-                assert select.select([self.p.stdout], [], [], max(0, deadline - time.monotonic()))[0], 'worker timeout'
-                chunk = self.p.stdout.read1(n - len(out))
-                assert chunk, 'worker exited: ' + str(self.p.poll())
+                ready(self.p.stdout)
+                try:
+                    chunk = os.read(self.p.stdout.fileno(), n - len(out))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    raise EOFError('worker exited: ' + str(self.p.poll()))
                 out.extend(chunk)
             return bytes(out)
+
         size, = struct.unpack('!I', read(4))
-        assert size <= 1024 * 1024
+        if not 0 < size <= 1024 * 1024:
+            raise ValueError('invalid worker frame size')
         return json.loads(read(size))
 
     def close(self):
-        self.p.stdin.close()
         try:
-            self.p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
+            try:
+                self.p.stdin.close()
+            except BrokenPipeError:
+                pass
+        finally:
+            try:
+                self.p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+            finally:
+                self.p.stdout.close()
 
 def validate(result, expected):
     assert 'error' not in result, result
@@ -75,6 +113,8 @@ def validate(result, expected):
     return joined
 
 def main():
+    if not __debug__:
+        raise RuntimeError('This test requires assertions. Run without -O.')
     parser = argparse.ArgumentParser()
     parser.add_argument('--worker', required=True)
     parser.add_argument('--resources', default=str(ROOT / 'third_party/paddleocr/models'))
@@ -83,7 +123,7 @@ def main():
     args = parser.parse_args()
     image = fixture()
     artifacts = ROOT / '.codex-session-data/paddle-build/tests'
-    artifacts.mkdir(exist_ok=True)
+    artifacts.mkdir(parents=True, exist_ok=True)
     image.save(artifacts / 'fixture.png')
     worker = Worker(args.worker, args.resources)
     records = []
@@ -137,7 +177,7 @@ def main():
             finally:
                 worker.close()
     destination = Path(args.out) if args.out else artifacts / 'worker-results.json'
-    destination.write_text(json.dumps(records, indent=2, ensure_ascii=False))
+    destination.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding='utf-8')
 
 if __name__ == '__main__':
     main()

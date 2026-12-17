@@ -98,6 +98,8 @@
 "HTTP 端口" = "HTTP Port";
 "Default: 8090. Valid range: 1024–65535. Changing the port while the service is running switches it automatically." = "Default: 8090. Valid range: 1024–65535. Changing the port while the service is running switches it automatically.";
 "默认端口为 8090。端口范围：1024-65535。服务运行时修改端口会自动切换。" = "Default: 8090. Valid range: 1024–65535. Changing the port while the service is running switches it automatically.";
+"Network Reset Incomplete" = "Network Reset Incomplete";
+"One or more recovery steps failed." = "One or more recovery steps failed.";
 "Port" = "Port";
 "端口" = "Port";
 "Wi-Fi & Cellular WAN Bridge" = "Wi-Fi & Cellular WAN Bridge";
@@ -127,3 +129,14 @@
 "正在获取当前局域网地址..." = "Getting the local network address...";
 "Copy / Share MCP Prompt" = "Copy / Share MCP Prompt";
 "复制并分享 MCP 提示词片段" = "Copy / Share MCP Prompt";
+"Reset Wi-Fi / Cellular & Kill Tasks" = "Reset Wi-Fi / Cellular & Kill Tasks";
+"Network and MCP tasks reset.\n\n- Stuck proxies cleared: %ld\n- App egress pins cleared: %ld\n- Injected app hooks unloaded: %ld\n- Background tasks/watchdogs stopped: %ld\n- Wi-Fi: %@  |  Airplane Mode: %@" = "Network and MCP tasks reset.\n\n- Stuck proxies cleared: %ld\n- App egress pins cleared: %ld\n- Injected app hooks unloaded: %ld\n- Background tasks/watchdogs stopped: %ld\n- Wi-Fi: %@  |  Airplane Mode: %@";
+"Network Reset Complete" = "Network Reset Complete";
+"Reset Signal Sent" = "Reset Signal Sent";
+"The recovery signal was sent to SpringBoard. If networking is still unresponsive, tap Respring in the top-right corner." = "The recovery signal was sent to SpringBoard. If networking is still unresponsive, tap Respring in the top-right corner.";
+"Reset Wi-Fi / Cellular & Kill Tasks?" = "Reset Wi-Fi / Cellular & Kill Tasks?";
+"This clears stuck Wi-Fi HTTP/HTTPS proxies, turns Airplane Mode off, restores Wi-Fi & Cellular Data, stops WAN/rotation tasks and watchdogs, clears all per-app egress pins, and unloads lingering AI-injected app hooks." = "This clears stuck Wi-Fi HTTP/HTTPS proxies, turns Airplane Mode off, restores Wi-Fi & Cellular Data, stops WAN/rotation tasks and watchdogs, clears all per-app egress pins, and unloads lingering AI-injected app hooks.";
+"Reset Everything" = "Reset Everything";
+"Resetting Network & Tasks..." = "Resetting Network & Tasks...";
+"Network & Task Recovery" = "Network & Task Recovery";
+"Clears stuck Wi-Fi proxies, disables Airplane Mode, restores Wi-Fi and Cellular Data, stops WAN/rotation tasks and watchdogs, removes all per-app egress pins, and unloads lingering AI-injected app hooks." = "Clears stuck Wi-Fi proxies, disables Airplane Mode, restores Wi-Fi and Cellular Data, stops WAN/rotation tasks and watchdogs, removes all per-app egress pins, and unloads lingering AI-injected app hooks.";

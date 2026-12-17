@@ -313,7 +313,7 @@ static NSDictionary *MCP_ReadGeneralPasteboardDirectlyOnCurrentThread(void) {
 static NSDictionary *MCP_ReadGeneralPasteboardDirectly(void) {
     __block NSDictionary *result;
 
-    if (MCP_ShouldAvoidDirectPasteboardRead()) {
+    if (MCP_ShouldAvoidDirectPasteboardRead() && ![NSThread isMainThread]) {
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
         static dispatch_queue_t pbReadQueue;
@@ -322,8 +322,11 @@ static NSDictionary *MCP_ReadGeneralPasteboardDirectly(void) {
             pbReadQueue = dispatch_queue_create("com.witchan.ios-mcp.clipboard.read", DISPATCH_QUEUE_SERIAL);
         });
 
+        NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + 5.0;
         dispatch_async(pbReadQueue, ^{
-            result = MCP_ReadGeneralPasteboardDirectlyOnCurrentThread();
+            if ([NSProcessInfo processInfo].systemUptime < deadline) {
+                result = MCP_ReadGeneralPasteboardDirectlyOnCurrentThread();
+            }
             dispatch_semaphore_signal(done);
         });
 
@@ -377,7 +380,7 @@ static NSDictionary *MCP_ReadGeneralPasteboardDirectly(void) {
 - (BOOL)writeText:(NSString *)text {
     if (!text) return NO;
 
-    if (!MCP_ShouldAvoidDirectPasteboardRead()) {
+    if (!MCP_ShouldAvoidDirectPasteboardRead() || [NSThread isMainThread]) {
         __block BOOL ok = NO;
         dispatch_block_t block = ^{
             [UIPasteboard generalPasteboard].string = text;
@@ -393,8 +396,8 @@ static NSDictionary *MCP_ReadGeneralPasteboardDirectly(void) {
         return ok;
     }
 
-    // Internal helper note
-    // Internal helper note
+    text = [text copy];
+    NSTimeInterval deadline = [NSProcessInfo processInfo].systemUptime + 5.0;
     __block BOOL ok = NO;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
 
@@ -405,6 +408,10 @@ static NSDictionary *MCP_ReadGeneralPasteboardDirectly(void) {
     });
 
     dispatch_async(pbQueue, ^{
+        if ([NSProcessInfo processInfo].systemUptime >= deadline) {
+            dispatch_semaphore_signal(done);
+            return;
+        }
         [UIPasteboard generalPasteboard].string = text;
         ok = YES;
         CLIPBOARD_LOG(@"Wrote clipboard textChars=%lu", (unsigned long)text.length);

@@ -117,9 +117,12 @@ static NSDictionary<NSString *, NSDictionary *> *MCPBuildContainerManifest(NSStr
     NSLock *_radioStateLock;
     NSDictionary *_cachedEgressProbe;
     NSTimeInterval _cachedEgressProbeAt;
+    NSDictionary *_egressNetwork;
+    NSUInteger _egressEpoch, _proxyEpoch;
     NSDictionary *_cachedProxyProbe;
     NSTimeInterval _cachedProxyProbeAt;
     NSMutableDictionary<NSString *, NSDictionary *> *_rotationJobs;
+    BOOL _radioMutationActive;
 }
 
 + (instancetype)sharedInstance {
@@ -142,7 +145,6 @@ static NSDictionary<NSString *, NSDictionary *> *MCPBuildContainerManifest(NSStr
     }
     return self;
 }
-
 - (NSDictionary *)sendEngineOp:(NSString *)op
                    forBundleId:(NSString *)bundleId
                           args:(NSDictionary *)args
@@ -2049,14 +2051,35 @@ static NSArray *MCPReadJSONFileArray(NSString *path) {
     return [obj isKindOfClass:[NSArray class]] ? (NSArray *)obj : @[];
 }
 
-static void MCPWriteJSONFile(id obj, NSString *path) {
-    if (!obj || !path.length) return;
-    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingPrettyPrinted error:NULL];
-    if (d.length) [d writeToFile:path atomically:YES];
+static BOOL MCPWriteJSONFile(id obj, NSString *path) {
+    if (!obj || !path.length || ![NSJSONSerialization isValidJSONObject:obj]) return NO;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+    return d.length > 0 && [d writeToFile:path atomically:YES];
+}
+
+static void *MCPRadioAppSupportImage(void) {
+    static void *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ image = dlopen("/System/Library/PrivateFrameworks/AppSupport.framework/AppSupport", RTLD_LAZY); });
+    return image;
+}
+
+static void *MCPRadioMobileWiFiImage(void) {
+    static void *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ image = dlopen("/System/Library/PrivateFrameworks/MobileWiFi.framework/MobileWiFi", RTLD_LAZY); });
+    return image;
+}
+
+static void *MCPRadioTelephonyImage(void) {
+    static void *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ image = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY); });
+    return image;
 }
 
 static id MCPCreateRadiosPreferences(void) {
-    dlopen("/System/Library/PrivateFrameworks/AppSupport.framework/AppSupport", RTLD_LAZY);
+    (void)MCPRadioAppSupportImage();
     Class rpCls = objc_getClass("RadiosPreferences");
     if (!rpCls) return nil;
     return [[rpCls alloc] init];
@@ -2131,7 +2154,7 @@ static BOOL MCPSetWiFiEnabledState(BOOL enabled) {
     else dispatch_sync(dispatch_get_main_queue(), work);
     if (ok) return YES;
 
-    void *mw = dlopen("/System/Library/PrivateFrameworks/MobileWiFi.framework/MobileWiFi", RTLD_LAZY);
+    void *mw = MCPRadioMobileWiFiImage();
     if (mw) {
         typedef void *(*WiFiClientCreateFn)(CFAllocatorRef);
         typedef void (*WiFiClientSetPropFn)(void *, CFStringRef, CFTypeRef);
@@ -2151,7 +2174,7 @@ static BOOL MCPSetWiFiEnabledState(BOOL enabled) {
 
 static BOOL MCPGetCellularDataEnabled(BOOL *outAvailable) {
     if (outAvailable) *outAvailable = NO;
-    void *ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+    void *ct = MCPRadioTelephonyImage();
     if (ct) {
         typedef Boolean (*CTDataPlanGetFn)(void);
         CTDataPlanGetFn fn = (CTDataPlanGetFn)dlsym(ct, "CTCellularDataPlanGetIsEnabled");
@@ -2173,7 +2196,7 @@ static BOOL MCPGetCellularDataEnabled(BOOL *outAvailable) {
 }
 
 static BOOL MCPSetCellularDataEnabled(BOOL enabled) {
-    void *ct = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+    void *ct = MCPRadioTelephonyImage();
     if (!ct) return NO;
     typedef void (*CTDataPlanSetFn)(Boolean);
     CTDataPlanSetFn setPlan = (CTDataPlanSetFn)dlsym(ct, "CTCellularDataPlanSetIsEnabled");
@@ -2198,7 +2221,9 @@ static BOOL MCPSetCellularDataEnabled(BOOL enabled) {
 }
 
 static void MCPDemandCellularInterfaceWake(void) {
-    void *nw = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY);
+    static void *nw;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ nw = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY); });
     if (!nw) return;
     typedef void *(*NWParamsCreateFn)(void *, void *);
     typedef void (*NWSetReqIfFn)(void *, int);
@@ -2215,6 +2240,8 @@ static void MCPDemandCellularInterfaceWake(void) {
     NWConnVoidFn cancelConn = (NWConnVoidFn)dlsym(nw, "nw_connection_cancel");
     if (!createParams || !setReqIf || !createEp || !createConn || !setQueue || !startConn || !cancelConn) return;
 
+    typedef void (*NWReleaseFn)(void *);
+    NWReleaseFn releaseObj = (NWReleaseFn)dlsym(nw, "nw_release");
     void *params = createParams(NULL, NULL);
     if (!params) return;
     setReqIf(params, 2); // nw_interface_type_cellular
@@ -2226,7 +2253,123 @@ static void MCPDemandCellularInterfaceWake(void) {
             startConn(conn);
             usleep(450 * 1000);
             cancelConn(conn);
+            if (releaseObj) releaseObj(conn);
         }
+        if (releaseObj) releaseObj(ep);
+    }
+    if (releaseObj) releaseObj(params);
+}
+
+static BOOL MCPProbeReady(int fd, short events, NSTimeInterval end) {
+    for (;;) {
+        double left = end - [NSProcessInfo processInfo].systemUptime;
+        if (left <= 0) return NO;
+        struct pollfd p = {.fd = fd, .events = events};
+        int rc = poll(&p, 1, (int)ceil(left * 1000.0));
+        if (rc < 0 && errno == EINTR) continue;
+        return rc > 0 && (p.revents & (events | POLLHUP)) != 0;
+    }
+}
+
+static NSString *MCPProbeBody(const struct sockaddr *addr, socklen_t len,
+                              unsigned int idx, const char *host, const char *path,
+                              NSTimeInterval seconds) {
+    int fd = socket(addr->sa_family, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    @try {
+        BOOL v6 = addr->sa_family == AF_INET6;
+        int fl = fcntl(fd, F_GETFL);
+        int one = 1;
+        if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 ||
+            fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0 ||
+            (idx && setsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                               v6 ? IPV6_BOUND_IF : IP_BOUND_IF, &idx, sizeof(idx)) != 0)) return nil;
+        NSTimeInterval end = [NSProcessInfo processInfo].systemUptime + seconds;
+        if (connect(fd, addr, len) != 0) {
+            if (errno != EINPROGRESS && errno != EINTR) return nil;
+            if (!MCPProbeReady(fd, POLLOUT, end)) return nil;
+            int err = 0;
+            socklen_t size = (socklen_t)sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &size) != 0 || err) return nil;
+        }
+        char req[256];
+        int count = snprintf(req, sizeof(req),
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ios-mcp/2.2\r\nConnection: close\r\n\r\n", path, host);
+        if (count <= 0 || (size_t)count >= sizeof(req)) return nil;
+        for (size_t sent = 0; sent < (size_t)count;) {
+            if (!MCPProbeReady(fd, POLLOUT, end)) return nil;
+            ssize_t n = send(fd, req + sent, (size_t)count - sent, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0) return nil;
+            sent += (size_t)n;
+        }
+        char data[8192];
+        size_t used = 0;
+        for (;;) {
+            if (used == sizeof(data) || !MCPProbeReady(fd, POLLIN, end)) return nil;
+            ssize_t n = recv(fd, data + used, sizeof(data) - used, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n < 0) return nil;
+            if (!n) break;
+            used += (size_t)n;
+        }
+        if (memchr(data, 0, used)) return nil;
+        NSString *raw = [[NSString alloc] initWithBytes:data length:used encoding:NSASCIIStringEncoding];
+        if (!raw) return nil;
+        NSRange split = [raw rangeOfString:@"\r\n\r\n"];
+        if (split.location == NSNotFound) return nil;
+        NSString *body = [raw substringFromIndex:NSMaxRange(split)];
+        NSArray<NSString *> *lines = [[raw substringToIndex:split.location] componentsSeparatedByString:@"\r\n"];
+        if (![lines.firstObject hasPrefix:@"HTTP/1.1 200 "] &&
+            ![lines.firstObject hasPrefix:@"HTTP/1.0 200 "]) return nil;
+        NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+        BOOL chunked = NO, hasLength = NO;
+        for (NSUInteger i = 1; i < lines.count; ++i) {
+            NSString *line = lines[i];
+            NSRange colon = [line rangeOfString:@":"];
+            if (colon.location == NSNotFound) return nil;
+            NSString *key = [[[line substringToIndex:colon.location] stringByTrimmingCharactersInSet:ws] lowercaseString];
+            if ([key isEqualToString:@"transfer-encoding"]) {
+                NSString *coding = [[line substringFromIndex:NSMaxRange(colon)] stringByTrimmingCharactersInSet:ws];
+                if (chunked || [coding caseInsensitiveCompare:@"chunked"] != NSOrderedSame) return nil;
+                chunked = YES;
+            }
+            if ([key isEqualToString:@"content-length"]) {
+                if (hasLength) return nil;
+                hasLength = YES;
+                NSString *value = [[line substringFromIndex:NSMaxRange(colon)] stringByTrimmingCharactersInSet:ws];
+                if (![value isEqualToString:[@(body.length) stringValue]]) return nil;
+            }
+        }
+        if (!chunked) return body;
+        if (hasLength) return nil;
+        NSMutableString *decoded = [NSMutableString string];
+        NSUInteger at = 0;
+        while (at < body.length) {
+            NSRange row = [body rangeOfString:@"\r\n" options:0 range:NSMakeRange(at, body.length - at)];
+            if (row.location == NSNotFound || row.location == at) return nil;
+            NSString *header = [body substringWithRange:NSMakeRange(at, row.location - at)];
+            NSString *digits = [header componentsSeparatedByString:@";"].firstObject;
+            NSScanner *scanner = [NSScanner scannerWithString:digits];
+            scanner.charactersToBeSkipped = nil;
+            unsigned long long size = 0;
+            if (!digits.length || [digits.lowercaseString hasPrefix:@"0x"] ||
+                ![scanner scanHexLongLong:&size] || !scanner.isAtEnd) return nil;
+            at = NSMaxRange(row);
+            if (size > body.length - at) return nil;
+            if (!size) {
+                if (![[body substringFromIndex:at] isEqualToString:@"\r\n"]) return nil;
+                return decoded;
+            }
+            [decoded appendString:[body substringWithRange:NSMakeRange(at, (NSUInteger)size)]];
+            at += (NSUInteger)size;
+            if (body.length - at < 2 || ![[body substringWithRange:NSMakeRange(at, 2)] isEqualToString:@"\r\n"]) return nil;
+            at += 2;
+        }
+        return nil;
+    } @finally {
+        close(fd);
     }
 }
 
@@ -2247,84 +2390,35 @@ static NSDictionary *MCPProbeExternalIPOnInterface(NSString *ifName, BOOL ipv6) 
     BOOL connectedOk = NO;
     NSString *errMsg = @"";
 
-    int sock = socket(family, SOCK_STREAM, 0);
-    if (sock >= 0) {
-        if (ifIdx != 0) {
-            if (ipv6) setsockopt(sock, IPPROTO_IPV6, IPV6_BOUND_IF, &ifIdx, sizeof(ifIdx));
-            else setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &ifIdx, sizeof(ifIdx));
-        }
-        int one = 1;
-        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        int fl = fcntl(sock, F_GETFL, 0);
-        if (fl >= 0) fcntl(sock, F_SETFL, fl | O_NONBLOCK);
-
-        struct sockaddr_storage ss;
-        memset(&ss, 0, sizeof(ss));
-        socklen_t slen = 0;
-        if (ipv6) {
-            struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
-            s6->sin6_family = AF_INET6;
-            s6->sin6_port = htons(80);
-            inet_pton(AF_INET6, targetIP, &s6->sin6_addr);
-            slen = sizeof(struct sockaddr_in6);
-        } else {
-            struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
-            s4->sin_family = AF_INET;
-            s4->sin_port = htons(80);
-            inet_pton(AF_INET, targetIP, &s4->sin_addr);
-            slen = sizeof(struct sockaddr_in);
-        }
-
-        int rc = connect(sock, (struct sockaddr *)&ss, slen);
-        if (rc == 0 || errno == EINPROGRESS) {
-            struct pollfd pfd = {.fd = sock, .events = POLLOUT, .revents = 0};
-            if (poll(&pfd, 1, 3500) > 0 && (pfd.revents & POLLOUT)) {
-                int soErr = 0;
-                socklen_t soLen = sizeof(soErr);
-                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0) {
-                    if (fl >= 0) fcntl(sock, F_SETFL, fl & ~O_NONBLOCK);
-                    struct timeval tv = {.tv_sec = 3, .tv_usec = 500000};
-                    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                    char reqBuf[256];
-                    snprintf(reqBuf, sizeof(reqBuf),
-                             "GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\nUser-Agent: ios-mcp/2.2\r\nConnection: close\r\n\r\n",
-                             hostHeader);
-                    send(sock, reqBuf, strlen(reqBuf), 0);
-                    char buf[4096];
-                    ssize_t n = 0;
-                    while (n < (ssize_t)(sizeof(buf) - 1)) {
-                        ssize_t r = recv(sock, buf + n, sizeof(buf) - 1 - (size_t)n, 0);
-                        if (r <= 0) break;
-                        n += r;
-                    }
-                    if (n > 0) {
-                        buf[n] = '\0';
-                        NSString *raw = [NSString stringWithUTF8String:buf] ?: @"";
-                        for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
-                            NSString *trim = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                            if ([trim hasPrefix:@"ip="]) externalIp = [trim substringFromIndex:3];
-                            else if ([trim hasPrefix:@"colo="]) colo = [trim substringFromIndex:5];
-                            else if ([trim hasPrefix:@"loc="]) loc = [trim substringFromIndex:4];
-                        }
-                        if (externalIp.length > 0) connectedOk = YES;
-                    } else {
-                        errMsg = @"empty response";
-                    }
-                } else {
-                    errMsg = [NSString stringWithFormat:@"connect error %d", soErr];
-                }
-            } else {
-                errMsg = @"connect timeout";
-            }
-        } else {
-            errMsg = [NSString stringWithFormat:@"%s", strerror(errno)];
-        }
-        close(sock);
+    struct sockaddr_storage ss = {0};
+    socklen_t slen;
+    if (ipv6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(80);
+        inet_pton(AF_INET6, targetIP, &s6->sin6_addr);
+        slen = (socklen_t)sizeof(*s6);
     } else {
-        errMsg = [NSString stringWithFormat:@"socket failed: %s", strerror(errno)];
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(80);
+        inet_pton(AF_INET, targetIP, &s4->sin_addr);
+        slen = (socklen_t)sizeof(*s4);
     }
-
+    NSString *trace = MCPProbeBody((const struct sockaddr *)&ss, slen, ifIdx, hostHeader, "/cdn-cgi/trace", 3.5);
+    NSCharacterSet *trimSet = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSString *line in [trace componentsSeparatedByString:@"\n"]) {
+        NSString *trim = [line stringByTrimmingCharactersInSet:trimSet];
+        if ([trim hasPrefix:@"ip="]) externalIp = [trim substringFromIndex:3];
+        else if ([trim hasPrefix:@"colo="]) colo = [trim substringFromIndex:5];
+        else if ([trim hasPrefix:@"loc="]) loc = [trim substringFromIndex:4];
+    }
+    struct in6_addr parsed = {0};
+    connectedOk = externalIp.length > 0 && inet_pton(family, externalIp.UTF8String, &parsed) == 1;
+    if (!connectedOk) {
+        externalIp = @""; loc = @""; colo = @"";
+        errMsg = @"No complete, valid response on requested interface and address family";
+    }
     // Fallback to api.ipify.org / api64.ipify.org if Cloudflare trace didn't resolve
     if (!connectedOk) {
         const char *fbHost = ipv6 ? "api64.ipify.org" : "api.ipify.org";
@@ -2333,38 +2427,17 @@ static NSDictionary *MCPProbeExternalIPOnInterface(NSString *ifName, BOOL ipv6) 
         hints.ai_socktype = SOCK_STREAM;
         struct addrinfo *res = NULL;
         if (getaddrinfo(fbHost, "80", &hints, &res) == 0 && res) {
-            int fbSock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-            if (fbSock >= 0) {
-                if (ifIdx != 0) {
-                    if (ipv6) setsockopt(fbSock, IPPROTO_IPV6, IPV6_BOUND_IF, &ifIdx, sizeof(ifIdx));
-                    else setsockopt(fbSock, IPPROTO_IP, IP_BOUND_IF, &ifIdx, sizeof(ifIdx));
+            @try {
+                NSString *body = [MCPProbeBody(res->ai_addr, res->ai_addrlen, ifIdx,
+                                               fbHost, "/?format=text", 3.0) stringByTrimmingCharactersInSet:trimSet];
+                if (body.length && inet_pton(family, body.UTF8String, &parsed) == 1) {
+                    externalIp = body;
+                    connectedOk = YES;
+                    errMsg = @"";
                 }
-                struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
-                setsockopt(fbSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                setsockopt(fbSock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                if (connect(fbSock, res->ai_addr, res->ai_addrlen) == 0) {
-                    char req[256];
-                    snprintf(req, sizeof(req), "GET /?format=text HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", fbHost);
-                    send(fbSock, req, strlen(req), 0);
-                    char b[1024];
-                    ssize_t n = recv(fbSock, b, sizeof(b) - 1, 0);
-                    if (n > 0) {
-                        b[n] = '\0';
-                        NSString *raw = [NSString stringWithUTF8String:b] ?: @"";
-                        NSRange sep = [raw rangeOfString:@"\r\n\r\n"];
-                        if (sep.location != NSNotFound) {
-                            NSString *body = [[raw substringFromIndex:sep.location + 4] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                            if (body.length > 0 && body.length < 64) {
-                                externalIp = body;
-                                connectedOk = YES;
-                                errMsg = @"";
-                            }
-                        }
-                    }
-                }
-                close(fbSock);
+            } @finally {
+                freeaddrinfo(res);
             }
-            freeaddrinfo(res);
         }
     }
 
@@ -2423,7 +2496,7 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     BOOL hasCellularHardware = NO;
     NSMutableDictionary *carriersOut = [NSMutableDictionary dictionary];
 
-    dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+    (void)MCPRadioTelephonyImage();
     Class ctCls = objc_getClass("CTTelephonyNetworkInfo");
     if (ctCls) {
         hasCellularHardware = YES;
@@ -2488,8 +2561,10 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
 
     NSDictionary *egress = nil;
     [_radioStateLock lock];
-    NSTimeInterval cacheAge = _cachedEgressProbeAt > 0 ? ([[NSDate date] timeIntervalSince1970] - _cachedEgressProbeAt) : 1e9;
-    if (!probeEgress && _cachedEgressProbe && cacheAge < 120.0) {
+    NSUInteger epoch = probeEgress ? ++_egressEpoch : _egressEpoch;
+    NSTimeInterval cacheAge = [NSProcessInfo processInfo].systemUptime - _cachedEgressProbeAt;
+    if (!probeEgress && _cachedEgressProbe && cacheAge >= 0 && cacheAge < 120.0 &&
+        [_egressNetwork isEqual:net] && !airplaneMode) {
         egress = _cachedEgressProbe;
     }
     [_radioStateLock unlock];
@@ -2521,8 +2596,11 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             @"probed_at": @([[NSDate date] timeIntervalSince1970])
         };
         [_radioStateLock lock];
-        _cachedEgressProbe = egress;
-        _cachedEgressProbeAt = [[NSDate date] timeIntervalSince1970];
+        if (epoch == _egressEpoch) {
+            _cachedEgressProbe = egress;
+            _egressNetwork = net;
+            _cachedEgressProbeAt = [NSProcessInfo processInfo].systemUptime;
+        }
         [_radioStateLock unlock];
     }
 
@@ -2535,16 +2613,19 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
 
     NSDictionary *proxyInfo = nil;
     [_radioStateLock lock];
-    NSTimeInterval proxyAge = _cachedProxyProbeAt > 0 ? ([[NSDate date] timeIntervalSince1970] - _cachedProxyProbeAt) : 1e9;
-    if (!probeEgress && _cachedProxyProbe && proxyAge < 30.0) {
+    NSTimeInterval proxyAge = [NSProcessInfo processInfo].systemUptime - _cachedProxyProbeAt;
+    if (!probeEgress && _cachedProxyProbe && proxyAge >= 0 && proxyAge < 30.0) {
         proxyInfo = _cachedProxyProbe;
     }
+    NSUInteger proxyEpoch = proxyInfo ? _proxyEpoch : ++_proxyEpoch;
     [_radioStateLock unlock];
-    if (!proxyInfo && (probeEgress || proxyAge >= 30.0)) {
+    if (!proxyInfo) {
         proxyInfo = MCPRunAppmodNetworkOp(@"inspect-network-proxies");
         [_radioStateLock lock];
-        _cachedProxyProbe = proxyInfo;
-        _cachedProxyProbeAt = [[NSDate date] timeIntervalSince1970];
+        if (proxyEpoch == _proxyEpoch) {
+            _cachedProxyProbe = proxyInfo;
+            _cachedProxyProbeAt = [NSProcessInfo processInfo].systemUptime;
+        }
         [_radioStateLock unlock];
     }
     BOOL sysProxyActive = [proxyInfo[@"system_proxy_active"] boolValue];
@@ -2602,14 +2683,15 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
 - (void)appendRotationHistoryEntry:(NSDictionary *)entry {
     if (!entry) return;
     NSString *histPath = [MCPStateDirPath() stringByAppendingPathComponent:@"ip_rotation_history.json"];
-    [_radioStateLock lock];
-    NSMutableArray *hist = [[MCPReadJSONFileArray(histPath) mutableCopy] ?: [NSMutableArray array] mutableCopy];
-    [hist addObject:entry];
-    while (hist.count > 50) {
-        [hist removeObjectAtIndex:0];
+    static NSObject *historyLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ historyLock = [NSObject new]; });
+    @synchronized (historyLock) {
+        NSMutableArray *hist = [MCPReadJSONFileArray(histPath) mutableCopy];
+        [hist addObject:entry];
+        if (hist.count > 50) [hist removeObjectsInRange:NSMakeRange(0, hist.count - 50)];
+        MCPWriteJSONFile(hist, histPath);
     }
-    MCPWriteJSONFile(hist, histPath);
-    [_radioStateLock unlock];
 }
 
 - (NSDictionary *)publicTunnelStatus {
@@ -2619,7 +2701,7 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     NSNumber *pidNum = dict[@"pid"];
     BOOL active = [dict[@"active"] boolValue];
     if (active && [pidNum respondsToSelector:@selector(intValue)] && [pidNum intValue] > 1) {
-        if (kill((pid_t)[pidNum intValue], 0) != 0) {
+        if (kill((pid_t)[pidNum intValue], 0) != 0 && errno == ESRCH) {
             NSMutableDictionary *m = [dict mutableCopy];
             m[@"active"] = @NO;
             m[@"process_alive"] = @NO;
@@ -2640,7 +2722,6 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     BOOL hasCloudflared = MCPIsExecutableFile(cfBin);
     NSString *sshBin = MCPResolvedJailbreakPath(@"/usr/bin/ssh");
     if (!MCPIsExecutableFile(sshBin)) sshBin = @"/usr/bin/ssh";
-    BOOL hasSSH = MCPIsExecutableFile(sshBin);
 
     NSString *usedProvider = (hasCloudflared && ![provider isEqualToString:@"ssh"]) ? @"cloudflared" : @"localhost.run";
     NSString *launchPath = [usedProvider isEqualToString:@"cloudflared"] ? cfBin : sshBin;
@@ -2690,6 +2771,12 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         }
     }
 
+    if (!publicUrl.length && [spawnResp[@"ok"] boolValue] && pidNum.intValue > 1) {
+        NSDictionary *cleanup = MCPHelperDaemonSendControlRequest(@{
+            @"helperd_op": @"stop_detached", @"tag": @"public_tunnel", @"pid": pidNum
+        }, 4.0, NULL);
+        if (![cleanup[@"stopped"] boolValue]) spawnErr = @"Tunnel URL timed out. Cleanup unconfirmed.";
+    }
     NSDictionary *statusObj = @{
         @"active": @(publicUrl.length > 0),
         @"auto_restart": @(publicUrl.length > 0),
@@ -2709,14 +2796,36 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     return statusObj;
 }
 
+- (BOOL)beginRadioMutation:(NSString **)error {
+    [_radioStateLock lock];
+    BOOL admitted = !_radioMutationActive;
+    if (admitted) _radioMutationActive = YES;
+    [_radioStateLock unlock];
+    if (!admitted && error) *error = @"Radio change in progress. Retry when idle.";
+    return admitted;
+}
+
+- (void)endRadioMutation {
+    [_radioStateLock lock];
+    _radioMutationActive = NO;
+    [_radioStateLock unlock];
+}
+
 - (void)handleNetworkChangeForTunnels {
-    NSDictionary *cur = [self publicTunnelStatus];
-    if ([cur[@"auto_restart"] boolValue] && ![cur[@"active"] boolValue]) {
-        NSString *provider = [cur[@"provider"] isKindOfClass:[NSString class]] ? cur[@"provider"] : @"auto";
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            [self startPublicTunnelInternalWithProvider:provider];
-        });
-    }
+    NSDictionary *candidate = [self publicTunnelStatus];
+    if (![candidate[@"auto_restart"] boolValue] || [candidate[@"active"] boolValue]) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (![self beginRadioMutation:NULL]) return;
+        @try {
+            NSDictionary *cur = [self publicTunnelStatus];
+            if ([cur[@"auto_restart"] boolValue] && ![cur[@"active"] boolValue]) {
+                NSString *provider = [cur[@"provider"] isKindOfClass:NSString.class] ? cur[@"provider"] : @"auto";
+                [self startPublicTunnelInternalWithProvider:provider];
+            }
+        } @finally {
+            [self endRadioMutation];
+        }
+    });
 }
 
 - (NSDictionary *)executeRotationJob:(NSString *)jobId
@@ -2737,17 +2846,8 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     BOOL hadActiveTunnel = [[self publicTunnelStatus][@"auto_restart"] boolValue];
     NSString *tunnelProvider = [self publicTunnelStatus][@"provider"] ?: @"auto";
 
-    // Arm out-of-process failsafe watchdog in mcp-helperd so Airplane Mode can never stay stuck ON
-    NSString *wdToken = [NSString stringWithFormat:@"rot-%@", jobId];
-    double wdDeadline = (holdSec + 18.0) * (double)MAX(maxRetries + 1, 1);
-    if (wdDeadline > 180.0) wdDeadline = 180.0;
-    NSDictionary *wdArmResp = MCPHelperDaemonSendControlRequest(@{
-        @"helperd_op": @"watchdog_arm",
-        @"token": wdToken,
-        @"action": @"radio_recover",
-        @"restore_wifi": @(wasWifiEnabled),
-        @"deadline_sec": @(wdDeadline)
-    }, 4.0, NULL);
+    BOOL watchdogDisarmed = YES;
+    BOOL recoveryFailed = NO;
 
     // Announce rotation on any active reverse WAN bridge sockets so the host bridge queues requests
     NSString *rotFrame = [NSString stringWithFormat:@"MCP-ROTATING {\"job_id\":\"%@\",\"hold_sec\":%d,\"method\":\"%@\"}\n",
@@ -2762,13 +2862,13 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         @"before_ip": beforeIP,
         @"before_ipv4": beforeIPv4,
         @"before_ipv6": beforeIPv6,
-        @"watchdog_armed": @([wdArmResp[@"ok"] boolValue]),
+        @"watchdog_armed": @NO,
         @"started_at": @([[NSDate date] timeIntervalSince1970])
     }];
     MCPWriteJSONFile(stateObj, statePath);
     [_radioStateLock lock];
-    _rotationJobs[jobId] = [stateObj copy];
-    [_radioStateLock unlock];
+    @try { _rotationJobs[jobId] = [stateObj copy]; }
+    @finally { [_radioStateLock unlock]; }
 
     NSString *afterIPv4 = @"";
     NSString *afterIPv6 = @"";
@@ -2777,33 +2877,67 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     BOOL ipChanged = NO;
     NSInteger attemptsRun = 0;
 
-    @try {
         for (NSInteger attempt = 0; attempt <= maxRetries; attempt++) {
             attemptsRun = attempt + 1;
-            double curHold = holdSec + (attempt * 3.0);
+            double curHold = holdSec + ((double)attempt * 3.0);
             NSString *curMethod = method;
             if ([method isEqualToString:@"auto"]) {
                 curMethod = (attempt == 0 && wasWifiEnabled) ? @"cellular_data_toggle" : (wasWifiEnabled ? @"airplane_preserve_wifi" : @"airplane_full");
             }
             methodUsed = curMethod;
 
-            if ([curMethod isEqualToString:@"cellular_data_toggle"]) {
-                MCPSetCellularDataEnabled(NO);
-                usleep((useconds_t)(curHold * 1000000.0));
-                MCPSetCellularDataEnabled(YES);
-            } else {
-                MCPSetAirplaneModeState(YES);
-                if ([curMethod isEqualToString:@"airplane_preserve_wifi"] && wasWifiEnabled) {
-                    usleep(350 * 1000);
-                    MCPSetWiFiEnabledState(YES);
+            BOOL dataOnly = [curMethod isEqualToString:@"cellular_data_toggle"];
+            BOOL changed = NO, restored = YES;
+            NSString *token = [NSString stringWithFormat:@"rot-%@-%ld", jobId, (long)attempt];
+            @try {
+                NSDictionary *arm = MCPHelperDaemonSendControlRequest(@{
+                    @"helperd_op": @"watchdog_arm", @"token": token,
+                    @"action": wasWifiEnabled ? @"radio_recover" : @"airplane_off",
+                    @"restore_wifi": @(wasWifiEnabled), @"deadline_sec": @(curHold + 18.0)
+                }, 4.0, NULL);
+                if (![arm[@"ok"] boolValue]) { recoveryFailed = YES; break; }
+                stateObj[@"watchdog_armed"] = @YES;
+                [_radioStateLock lock];
+                @try { _rotationJobs[jobId] = [stateObj copy]; }
+                @finally { [_radioStateLock unlock]; }
+                MCPWriteJSONFile(stateObj, statePath);
+                restored = NO;
+                changed = dataOnly ? MCPSetCellularDataEnabled(NO) : MCPSetAirplaneModeState(YES);
+                if (changed) {
+                    if (!dataOnly && wasWifiEnabled && [curMethod isEqualToString:@"airplane_preserve_wifi"]) {
+                        usleep(350000);
+                        MCPSetWiFiEnabledState(YES);
+                    }
+                    [NSThread sleepForTimeInterval:curHold];
                 }
-                usleep((useconds_t)(curHold * 1000000.0));
-                MCPSetAirplaneModeState(NO);
-                if (wasWifiEnabled) {
-                    usleep(300 * 1000);
-                    MCPSetWiFiEnabledState(YES);
+            } @finally {
+                @try {
+                    if (!restored) {
+                        restored = dataOnly ? MCPSetCellularDataEnabled(YES) : MCPSetAirplaneModeState(NO);
+                        if (!dataOnly && wasWifiEnabled) {
+                            usleep(300000);
+                            BOOL radioOK = restored;
+                            restored = NO;
+                            restored = MCPSetWiFiEnabledState(YES) && radioOK;
+                        }
+                    }
+                } @finally {
+                    if (restored) {
+                        NSDictionary *reply = MCPHelperDaemonSendControlRequest(@{
+                            @"helperd_op": @"watchdog_disarm", @"token": token
+                        }, 4.0, NULL);
+                        watchdogDisarmed = watchdogDisarmed && [reply[@"ok"] boolValue] && [reply[@"was_armed"] boolValue];
+                    } else {
+                        watchdogDisarmed = NO;
+                    }
                 }
             }
+            stateObj[@"watchdog_armed"] = @(!watchdogDisarmed);
+            [_radioStateLock lock];
+            @try { _rotationJobs[jobId] = [stateObj copy]; }
+            @finally { [_radioStateLock unlock]; }
+            MCPWriteJSONFile(stateObj, statePath);
+            if (!changed || !restored || !watchdogDisarmed) { recoveryFailed = YES; break; }
 
             // Poll up to 22 seconds for pdp_ip* cellular data to come back online
             for (int waitTick = 0; waitTick < 44; waitTick++) {
@@ -2830,16 +2964,8 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             }
         }
 
-        if (hadActiveTunnel) {
-            [self startPublicTunnelInternalWithProvider:tunnelProvider];
-        }
-    } @finally {
-        // Ensure Airplane Mode is definitely OFF and disarm out-of-process watchdog
-        MCPSetAirplaneModeState(NO);
-        if (wasWifiEnabled && ![method isEqualToString:@"airplane_full"]) {
-            MCPSetWiFiEnabledState(YES);
-        }
-        MCPHelperDaemonSendControlRequest(@{@"helperd_op": @"watchdog_disarm", @"token": wdToken}, 4.0, NULL);
+    if (hadActiveTunnel && !recoveryFailed) {
+        [self startPublicTunnelInternalWithProvider:tunnelProvider];
     }
 
     NSDictionary *finalSnap = [self cellularRadioSnapshotWithEgressProbe:NO];
@@ -2859,9 +2985,9 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     }
 
     NSDictionary *finalResult = @{
-        @"ok": @(afterIP.length > 0 || [finalSnap[@"cellular_connected"] boolValue]),
+        @"ok": @(!recoveryFailed && (afterIP.length > 0 || [finalSnap[@"cellular_connected"] boolValue])),
         @"job_id": jobId,
-        @"status": @"completed",
+        @"status": recoveryFailed ? @"failed" : @"completed",
         @"rotated": @(ipChanged),
         @"ip_changed": @(ipChanged),
         @"method_requested": method,
@@ -2878,15 +3004,26 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         @"interface": finalSnap[@"cellular_interface"] ?: @"pdp_ip0",
         @"duration_ms": @(elapsedMs),
         @"completed_at": @([[NSDate date] timeIntervalSince1970]),
-        @"watchdog_disarmed": @YES,
+        @"watchdog_disarmed": @(watchdogDisarmed),
         @"public_tunnel": [self publicTunnelStatus],
         @"persona_synced": @(personaSyncResult != nil)
     };
 
     MCPWriteJSONFile(finalResult, statePath);
     [_radioStateLock lock];
-    _rotationJobs[jobId] = finalResult;
-    [_radioStateLock unlock];
+    @try {
+        _rotationJobs[jobId] = finalResult;
+        while (_rotationJobs.count > 50) {
+            NSString *oldest = nil;
+            for (NSString *key in _rotationJobs) {
+                if ([key isEqualToString:jobId]) continue;
+                if (!oldest || [_rotationJobs[key][@"completed_at"] doubleValue] <
+                               [_rotationJobs[oldest][@"completed_at"] doubleValue]) oldest = key;
+            }
+            if (!oldest) break;
+            [_rotationJobs removeObjectForKey:oldest];
+        }
+    } @finally { [_radioStateLock unlock]; }
     [self appendRotationHistoryEntry:@{
         @"job_id": jobId,
         @"timestamp": finalResult[@"completed_at"],
@@ -2933,6 +3070,18 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
 - (NSDictionary *)resetNetworkAndRadioStateWithArgs:(NSDictionary *)args
                                               error:(NSString **)error {
     if (error) *error = nil;
+    NSString *reasonStr = [args[@"reason"] isKindOfClass:[NSString class]] ? args[@"reason"] : @"";
+    BOOL emergencyRescue = [reasonStr isEqualToString:@"settings_recovery_button"] || [args[@"force"] boolValue];
+    BOOL acquiredMutation = [self beginRadioMutation:emergencyRescue ? NULL : error];
+    if (!acquiredMutation && emergencyRescue) {
+        for (int waitIdx = 0; waitIdx < 25; waitIdx++) {
+            usleep(200 * 1000);
+            acquiredMutation = [self beginRadioMutation:NULL];
+            if (acquiredMutation) break;
+        }
+    }
+    if (!acquiredMutation && !emergencyRescue) return nil;
+    @try {
     BOOL unloadEngines = [args[@"unload_injected_engines"] boolValue];
     BOOL resetWanBridge = [args[@"reset_wan_bridge"] boolValue];
     BOOL cycleWifi = [args[@"cycle_wifi"] boolValue];
@@ -2942,7 +3091,7 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     NSDictionary *wdResp = MCPHelperDaemonSendControlRequest(@{@"helperd_op": @"watchdog_disarm", @"token": @"*"}, 4.0, NULL) ?: @{};
     NSDictionary *detResp = MCPHelperDaemonSendControlRequest(@{@"helperd_op": @"stop_detached", @"tag": @"*"}, 4.0, NULL) ?: @{};
     NSString *statusJsonPath = [MCPWorkDirPath() stringByAppendingPathComponent:@"wan_status.json"];
-    MCPWriteJSONFile(@{
+    BOOL tunnelSaved = MCPWriteJSONFile(@{
         @"active": @NO,
         @"auto_restart": @NO,
         @"public_url": @"",
@@ -2987,6 +3136,9 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     [_appEgressPins removeAllObjects];
     [_rotationJobs removeAllObjects];
     _cachedEgressProbe = nil;
+    ++_egressEpoch;
+    ++_proxyEpoch;
+    _egressNetwork = nil;
     _cachedEgressProbeAt = 0;
     _cachedProxyProbe = nil;
     _cachedProxyProbeAt = 0;
@@ -3030,12 +3182,13 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     }
 
     // 7. Reset ip_rotation_state.json to idle and write reset receipt for Settings UI
-    MCPWriteJSONFile(@{@"status": @"idle", @"reset_at": @([[NSDate date] timeIntervalSince1970])},
+    BOOL idleSaved = MCPWriteJSONFile(@{@"status": @"idle", @"reset_at": @([[NSDate date] timeIntervalSince1970])},
                      [MCPStateDirPath() stringByAppendingPathComponent:@"ip_rotation_state.json"]);
 
     NSDictionary *postSnap = [self cellularRadioSnapshotWithEgressProbe:NO];
     NSDictionary *report = @{
-        @"ok": @YES,
+        @"ok": @(idleSaved && tunnelSaved && apSet && cellSet && wifiSet &&
+                 [wdResp[@"ok"] boolValue] && [detResp[@"ok"] boolValue] && [proxyReset[@"ok"] boolValue]),
         @"action": @"reset_network",
         @"reason": reason,
         @"timestamp": @([[NSDate date] timeIntervalSince1970]),
@@ -3053,9 +3206,13 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         @"wan_bridge_reset": resetWanBridge ? @YES : @NO,
         @"cellular": postSnap
     };
-    MCPWriteJSONFile(report, [MCPStateDirPath() stringByAppendingPathComponent:@"last_network_reset.json"]);
+    if (!MCPWriteJSONFile(report, [MCPStateDirPath() stringByAppendingPathComponent:@"last_network_reset.json"])) {
+        if (error) *error = @"Reset ran but its receipt could not be saved";
+        return nil;
+    }
     [[MCPServer sharedInstance] publishSSEEvent:@"network_reset" payload:report];
     return report;
+    } @finally { if (acquiredMutation) [self endRadioMutation]; }
 }
 
 - (NSDictionary *)wanCellularControllerWithArgs:(NSDictionary *)args
@@ -3119,26 +3276,35 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         if ([state isEqualToString:@"status"]) {
             return @{@"ok": @YES, @"action": @"airplane_mode", @"airplane_mode": @(cur), @"controllable": @(apAvail)};
         }
+        if (![self beginRadioMutation:error]) return nil;
+        @try {
         BOOL want = [state isEqualToString:@"toggle"] ? !cur : ([state isEqualToString:@"on"] || [state isEqualToString:@"true"] || [state isEqualToString:@"1"]);
         BOOL wasWifi = MCPGetWiFiEnabledState(NULL, NULL);
-        if (want && keepWifi && wasWifi) {
-            MCPHelperDaemonSendControlRequest(@{
-                @"helperd_op": @"watchdog_arm",
-                @"token": @"ap-keep-wifi",
-                @"action": @"wifi_on",
-                @"restore_wifi": @YES,
-                @"deadline_sec": @12.0
-            }, 3.0, NULL);
-        }
-        BOOL applied = MCPSetAirplaneModeState(want);
-        if (applied && want && keepWifi && wasWifi) {
-            usleep(250 * 1000);
-            MCPSetWiFiEnabledState(YES);
-            usleep(450 * 1000);
-            if (!MCPGetWiFiEnabledState(NULL, NULL)) {
-                MCPSetWiFiEnabledState(YES);
+        BOOL protect = want && keepWifi && wasWifi;
+        BOOL applied = NO;
+        NSString *token = [@"ap-keep-wifi-" stringByAppendingString:[NSUUID UUID].UUIDString];
+        @try {
+            if (protect) {
+                NSDictionary *arm = MCPHelperDaemonSendControlRequest(@{
+                    @"helperd_op": @"watchdog_arm", @"token": token,
+                    @"action": @"wifi_on", @"restore_wifi": @YES, @"deadline_sec": @12.0
+                }, 3.0, NULL);
+                if (![arm[@"ok"] boolValue]) {
+                    if (error) *error = @"Wi-Fi recovery unavailable";
+                    return nil;
+                }
             }
-            MCPHelperDaemonSendControlRequest(@{@"helperd_op": @"watchdog_disarm", @"token": @"ap-keep-wifi"}, 3.0, NULL);
+            applied = MCPSetAirplaneModeState(want);
+            if (applied && protect) {
+                usleep(250000);
+                MCPSetWiFiEnabledState(YES);
+                usleep(450000);
+                if (!MCPGetWiFiEnabledState(NULL, NULL)) MCPSetWiFiEnabledState(YES);
+            }
+        } @finally {
+            if (protect) MCPHelperDaemonSendControlRequest(@{
+                @"helperd_op": @"watchdog_disarm", @"token": token
+            }, 3.0, NULL);
         }
         usleep(250 * 1000);
         BOOL after = MCPGetAirplaneModeState(&apAvail);
@@ -3150,6 +3316,7 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             @"keep_wifi": keepWifi ? @YES : @NO,
             @"wifi_enabled": MCPGetWiFiEnabledState(NULL, NULL) ? @YES : @NO
         };
+        } @finally { [self endRadioMutation]; }
     }
 
     if ([action isEqualToString:@"cellular_data"]) {
@@ -3159,6 +3326,8 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         if ([state isEqualToString:@"status"]) {
             return @{@"ok": @YES, @"action": @"cellular_data", @"cellular_data_enabled": @(cur), @"controllable": @(avail)};
         }
+        if (![self beginRadioMutation:error]) return nil;
+        @try {
         BOOL want = [state isEqualToString:@"toggle"] ? !cur : ([state isEqualToString:@"on"] || [state isEqualToString:@"true"] || [state isEqualToString:@"1"]);
         BOOL applied = MCPSetCellularDataEnabled(want);
         usleep(300 * 1000);
@@ -3169,6 +3338,7 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             @"requested": @(want),
             @"cellular_data_enabled": @(after)
         };
+        } @finally { [self endRadioMutation]; }
     }
 
     if ([action isEqualToString:@"switch_egress"]) {
@@ -3254,6 +3424,9 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         }
 
         // Device-wide Wi-Fi toggle with strict cellular pre-flight safety guard
+        if (![self beginRadioMutation:error]) return nil;
+        BOOL transferred = NO;
+        @try {
         if ([target isEqualToString:@"cellular"]) {
             NSDictionary *snap = [self cellularRadioSnapshotWithEgressProbe:YES];
             if (![snap[@"cellular_egress_reachable"] boolValue] && ![args[@"force"] boolValue]) {
@@ -3275,9 +3448,12 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             if (runAsync) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
                                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    MCPSetWiFiEnabledState(NO);
-                    [[MCPServer sharedInstance] handleNetworkOrWanConfigurationChange];
+                    @try {
+                        MCPSetWiFiEnabledState(NO);
+                        [[MCPServer sharedInstance] handleNetworkOrWanConfigurationChange];
+                    } @finally { [self endRadioMutation]; }
                 });
+                transferred = YES;
                 return @{
                     @"ok": @YES,
                     @"action": @"switch_egress",
@@ -3314,6 +3490,7 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
                 @"network": IOSMCPNetworkInterfacesSummary()
             };
         }
+        } @finally { if (!transferred) [self endRadioMutation]; }
     }
 
     if ([action isEqualToString:@"rotate_egress"] || [action isEqualToString:@"rotate_ip"] || [action isEqualToString:@"reset_ip"]) {
@@ -3339,6 +3516,24 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         BOOL runAsync = (args[@"async"] != nil) ? [args[@"async"] boolValue] : defaultAsync;
         NSString *jobId = [[[NSUUID UUID] UUIDString] substringToIndex:12];
 
+        if (![self beginRadioMutation:error]) return nil;
+        BOOL transferred = NO;
+        @try {
+            NSDictionary *(^runJob)(void) = ^NSDictionary *{
+                @try {
+                    return [self executeRotationJob:jobId method:method holdSeconds:holdSec
+                                  requireIPChange:requireIPChange maxRetries:maxRetries
+                                   syncPersonaBid:syncPersonaBid webhookURL:webhookURL];
+                } @catch (NSException *exception) {
+                    NSDictionary *failure = @{@"ok": @NO, @"status": @"failed",
+                        @"job_id": jobId, @"error": exception.name};
+                    [self->_radioStateLock lock];
+                    @try { self->_rotationJobs[jobId] = failure; }
+                    @finally { [self->_radioStateLock unlock]; }
+                    MCPWriteJSONFile(failure, [MCPStateDirPath() stringByAppendingPathComponent:@"ip_rotation_state.json"]);
+                    return failure;
+                }
+            };
         if (runAsync) {
             NSDictionary *scheduled = @{
                 @"ok": @YES,
@@ -3352,26 +3547,19 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
                 @"poll_tool": @"wan_cellular_controller",
                 @"poll_args": @{@"action": @"rotation_status", @"job_id": jobId}
             };
+            [_radioStateLock lock];
+            @try { _rotationJobs[jobId] = scheduled; }
+            @finally { [_radioStateLock unlock]; }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)),
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                [self executeRotationJob:jobId
-                                  method:method
-                             holdSeconds:holdSec
-                         requireIPChange:requireIPChange
-                              maxRetries:maxRetries
-                          syncPersonaBid:syncPersonaBid
-                              webhookURL:webhookURL];
+                @try { (void)runJob(); }
+                @finally { [self endRadioMutation]; }
             });
+            transferred = YES;
             return scheduled;
         }
-
-        return [self executeRotationJob:jobId
-                                 method:method
-                            holdSeconds:holdSec
-                        requireIPChange:requireIPChange
-                             maxRetries:maxRetries
-                         syncPersonaBid:syncPersonaBid
-                             webhookURL:webhookURL];
+        return runJob();
+        } @finally { if (!transferred) [self endRadioMutation]; }
     }
 
     if ([action isEqualToString:@"rotation_status"]) {
@@ -3382,7 +3570,10 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             job = _rotationJobs[jobId];
             [_radioStateLock unlock];
         }
-        if (!job) job = [self latestRotationState];
+        if (!job) {
+            NSDictionary *latest = [self latestRotationState];
+            if (!jobId.length || [latest[@"job_id"] isEqual:jobId]) job = latest;
+        }
         return @{
             @"ok": @YES,
             @"action": @"rotation_status",
@@ -3458,6 +3649,9 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
         };
     }
 
+    if ([action isEqualToString:@"start_public_tunnel"] || [action isEqualToString:@"stop_public_tunnel"]) {
+        if (![self beginRadioMutation:error]) return nil;
+        @try {
     if ([action isEqualToString:@"start_public_tunnel"]) {
         NSString *provider = [args[@"provider"] isKindOfClass:NSString.class] ? [args[@"provider"] lowercaseString] : @"auto";
         NSDictionary *statusObj = [self startPublicTunnelInternalWithProvider:provider];
@@ -3470,12 +3664,13 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
     }
 
     if ([action isEqualToString:@"stop_public_tunnel"]) {
-        NSDictionary *prev = [self publicTunnelStatus];
-        MCPHelperDaemonSendControlRequest(@{
-            @"helperd_op": @"stop_detached",
-            @"tag": @"public_tunnel",
-            @"pid": prev[@"pid"] ?: @0
+        NSDictionary *stopReply = MCPHelperDaemonSendControlRequest(@{
+            @"helperd_op": @"stop_detached", @"tag": @"public_tunnel"
         }, 4.0, NULL);
+        if (![stopReply[@"ok"] boolValue]) {
+            if (error) *error = @"Tunnel stop was not acknowledged";
+            return nil;
+        }
         NSDictionary *statusObj = @{
             @"active": @NO,
             @"auto_restart": @NO,
@@ -3489,6 +3684,9 @@ static NSDictionary *MCPRunAppmodNetworkOp(NSString *subcommand) {
             @"action": @"stop_public_tunnel",
             @"tunnel": statusObj
         };
+    }
+
+        } @finally { [self endRadioMutation]; }
     }
 
     if (error) *error = [NSString stringWithFormat:@"Unsupported wan_cellular_controller action '%@' (expected: status, connectivity_check, wake_cellular, switch_egress, airplane_mode, cellular_data, rotate_egress, rotation_status, rotation_history, configure_bridge, start_public_tunnel, stop_public_tunnel, reset_network)", action];

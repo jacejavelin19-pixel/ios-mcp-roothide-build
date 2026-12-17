@@ -5,16 +5,20 @@
 
 #define LOG_LOG(fmt, ...) [MCPLogger log:@"[LogManager] " fmt, ##__VA_ARGS__]
 
-static NSString *LogRedactString(NSString *input) {
-    if (![input isKindOfClass:[NSString class]] || !input.length || !IOSMCPRedactSensitiveEnabled()) return input;
+static NSString *LogRedactString(NSString *input, BOOL enabled) {
+    if (![input isKindOfClass:NSString.class] || !input.length || !enabled) return input;
+    static NSRegularExpression *dataRe, *jwtRe, *paramRe;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dataRe = [NSRegularExpression regularExpressionWithPattern:@"data:[^;\\s]+;base64,[A-Za-z0-9+/=]{128,}" options:0 error:NULL];
+        jwtRe = [NSRegularExpression regularExpressionWithPattern:@"(Bearer\\s+)?eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}" options:0 error:NULL];
+        paramRe = [NSRegularExpression regularExpressionWithPattern:@"((?:access_token|refresh_token|id_token|api_key|apikey|client_secret|password|session_id|auth_token)=)([^&\\s\"']+)" options:NSRegularExpressionCaseInsensitive error:NULL];
+    });
     NSString *s = input;
     if ([s containsString:@"data:"] && [s containsString:@";base64,"]) {
-        NSRegularExpression *dataRe = [NSRegularExpression regularExpressionWithPattern:@"data:[^;\\s]+;base64,[A-Za-z0-9+/=]{128,}" options:0 error:NULL];
         s = [dataRe stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"<folded:data-url-base64>"];
     }
-    NSRegularExpression *jwtRe = [NSRegularExpression regularExpressionWithPattern:@"(Bearer\\s+)?eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}" options:0 error:NULL];
     s = [jwtRe stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"<redacted:jwt>"];
-    NSRegularExpression *paramRe = [NSRegularExpression regularExpressionWithPattern:@"((?:access_token|refresh_token|id_token|api_key|apikey|client_secret|password|session_id|auth_token)=)([^&\\s\"']+)" options:NSRegularExpressionCaseInsensitive error:NULL];
     s = [paramRe stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"$1<redacted>"];
     return s;
 }
@@ -89,25 +93,36 @@ static NSArray<NSString *> *LogCrashDirectories(void) {
     }
 
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
-    BOOL truncated = NO;
-    NSString *helperError = nil;
-    for (NSString *line in [output componentsSeparatedByString:@"\n"]) {
+    __block BOOL truncated = NO;
+    __block NSString *helperError = nil;
+    BOOL redact = IOSMCPRedactSensitiveEnabled();
+    [output enumerateLinesUsingBlock:^(NSString *line, __unused BOOL *stop) {
+        @autoreleasepool {
         NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (trimmed.length == 0) continue;
+        if (trimmed.length == 0) return;
         NSData *d = [trimmed dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        if (![obj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        if (![obj isKindOfClass:[NSDictionary class]]) return;
         if (obj[@"_summary"]) {
-            truncated = [obj[@"truncated"] boolValue];
-            continue;
+            if ([obj[@"truncated"] respondsToSelector:@selector(boolValue)] && [obj[@"truncated"] boolValue]) truncated = YES;
+            return;
         }
-        if (obj[@"_error"]) { helperError = obj[@"_error"]; continue; }
-        if ([obj[@"message"] isKindOfClass:[NSString class]] && IOSMCPRedactSensitiveEnabled()) {
+        if (obj[@"_error"]) {
+            helperError = [obj[@"_error"] description];
+            return;
+        }
+        if (entries.count >= (NSUInteger)maxLines) { truncated = YES; return; }
+        if ([obj[@"message"] isKindOfClass:NSString.class] && redact) {
             NSMutableDictionary *mObj = [obj mutableCopy];
-            mObj[@"message"] = LogRedactString(obj[@"message"]);
+            mObj[@"message"] = LogRedactString(obj[@"message"], redact);
             obj = mObj;
         }
         [entries addObject:obj];
+        }
+    }];
+    if (exitCode != 0 && !helperError.length) {
+        helperError = [NSString stringWithFormat:@"Log helper exited %d", exitCode];
+        truncated = YES;
     }
 
     if (entries.count == 0 && helperError.length) {
@@ -123,7 +138,7 @@ static NSArray<NSString *> *LogCrashDirectories(void) {
         @"capture_seconds": @(lastSeconds),
         @"process": process ?: @"",
         @"mode": @"live_stream",
-        @"redacted": @(IOSMCPRedactSensitiveEnabled()),
+        @"redacted": @(redact),
         @"truncated": @(truncated)
     };
 }
@@ -195,7 +210,7 @@ static NSArray<NSString *> *LogCrashDirectories(void) {
                              readError.localizedDescription ?: @"unreadable"];
         return nil;
     }
-    return @{@"path": path, @"content": LogRedactString(content)};
+    return @{@"path": path, @"content": LogRedactString(content, IOSMCPRedactSensitiveEnabled())};
 }
 
 @end

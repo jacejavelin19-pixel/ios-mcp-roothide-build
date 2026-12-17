@@ -3,6 +3,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <stdio.h>
 #import <string.h>
 #import <sys/time.h>
 #import <sys/file.h>
@@ -43,7 +44,8 @@ static NSString *MCPLoggerSanitizedMessage(NSString *message) {
     NSString *clean = [message stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
     clean = [clean stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
     if (clean.length > 4096) {
-        clean = [[clean substringToIndex:4096] stringByAppendingString:@"...<truncated>"];
+        NSUInteger end = [clean rangeOfComposedCharacterSequenceAtIndex:4096].location;
+        clean = [[clean substringToIndex:end] stringByAppendingString:@"...<truncated>"];
     }
     return clean;
 }
@@ -232,7 +234,7 @@ static BOOL MCPLoggerWriteAll(int fd, NSData *data) {
         NSString *logPath = [self logFilePath];
         NSString *previousPath = [self previousLogFilePath];
         NSString *lockPath = [self lockFilePath];
-        int lockFd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR, 0644);
+        int lockFd = open(lockPath.fileSystemRepresentation, O_CLOEXEC | O_CREAT | O_RDWR, 0644);
         if (lockFd < 0) {
             MCPLoggerSetLastErrno(@"open_lock", errno);
             return;
@@ -260,26 +262,15 @@ static BOOL MCPLoggerWriteAll(int fd, NSData *data) {
         }
 
         if (currentSize > 0 && currentSize + lineData.length > MCPLoggerMaxBytes) {
-            NSString *oldestPath = [self archivedLogFilePathAtIndex:MCPLoggerMaxArchives];
-            if (unlink(oldestPath.fileSystemRepresentation) < 0 && errno != ENOENT) {
-                MCPLoggerSetLastErrno(@"unlink_previous", errno);
-                operationHadError = YES;
-            }
-            for (NSUInteger index = MCPLoggerMaxArchives; index > 1; index--) {
-                NSString *fromPath = [self archivedLogFilePathAtIndex:index - 1];
-                NSString *toPath = [self archivedLogFilePathAtIndex:index];
-                if (rename(fromPath.fileSystemRepresentation, toPath.fileSystemRepresentation) < 0 && errno != ENOENT) {
-                    MCPLoggerSetLastErrno(@"rotate_archive", errno);
-                    operationHadError = YES;
-                }
-            }
             if (rename(logPath.fileSystemRepresentation, previousPath.fileSystemRepresentation) < 0 && errno != ENOENT) {
                 MCPLoggerSetLastErrno(@"rotate", errno);
-                operationHadError = YES;
+                (void)flock(lockFd, LOCK_UN);
+                close(lockFd);
+                return;
             }
         }
 
-        int logFd = open(logPath.fileSystemRepresentation, O_CREAT | O_APPEND | O_WRONLY, 0644);
+        int logFd = open(logPath.fileSystemRepresentation, O_CLOEXEC | O_CREAT | O_APPEND | O_WRONLY, 0644);
         if (logFd < 0) {
             MCPLoggerSetLastErrno(@"open_log", errno);
         } else {
@@ -307,7 +298,7 @@ static BOOL MCPLoggerWriteAll(int fd, NSData *data) {
       withIntermediateDirectories:YES
                        attributes:@{NSFilePosixPermissions: @0755}
                             error:nil];
-        int lockFd = open([self lockFilePath].fileSystemRepresentation, O_CREAT | O_RDWR, 0644);
+        int lockFd = open([self lockFilePath].fileSystemRepresentation, O_CLOEXEC | O_CREAT | O_RDWR, 0644);
         if (lockFd < 0) {
             ok = NO;
             localError = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];

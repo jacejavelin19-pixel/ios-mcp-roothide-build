@@ -4,6 +4,7 @@
 #import "IOSMCPPreferences.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/stat.h>
+#import <stdio.h>
 #import <zlib.h>
 
 #define FS_LOG(fmt, ...) [MCPLogger log:@"[FileSystem] " fmt, ##__VA_ARGS__]
@@ -181,14 +182,12 @@ static BOOL FSIsTmpRootPath(NSString *path) {
         return nil;
     }
 
-    NSMutableOrderedSet<NSString *> *mergedNames = [NSMutableOrderedSet orderedSet];
     NSMutableDictionary<NSString *, NSString *> *nameToDir = [NSMutableDictionary dictionary];
 
     NSError *listError = nil;
     NSArray<NSString *> *primaryNames = [fm contentsOfDirectoryAtPath:resolved error:&listError];
     if (primaryNames) {
         for (NSString *n in primaryNames) {
-            [mergedNames addObject:n];
             nameToDir[n] = resolved;
         }
     }
@@ -197,15 +196,14 @@ static BOOL FSIsTmpRootPath(NSString *path) {
         if ([fm fileExistsAtPath:path isDirectory:&rawIsDir] && rawIsDir) {
             NSArray<NSString *> *rawNames = [fm contentsOfDirectoryAtPath:path error:nil];
             for (NSString *n in rawNames) {
-                if (![mergedNames containsObject:n]) {
-                    [mergedNames addObject:n];
+                if (!nameToDir[n]) {
                     nameToDir[n] = path;
                 }
             }
         }
     }
 
-    if (!primaryNames && mergedNames.count == 0) {
+    if (!primaryNames && nameToDir.count == 0) {
         if (error) *error = [NSString stringWithFormat:@"Cannot list directory: %@",
                              listError.localizedDescription ?: @"permission denied"];
         FS_LOG(@"list failed path=%@ err=%@", path, listError.localizedDescription ?: @"-");
@@ -213,7 +211,7 @@ static BOOL FSIsTmpRootPath(NSString *path) {
     }
 
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
-    NSArray<NSString *> *sortedNames = [[mergedNames array] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    NSArray<NSString *> *sortedNames = [nameToDir.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
     for (NSString *name in sortedNames) {
         NSString *parentDir = nameToDir[name] ?: resolved;
         NSString *child = [parentDir stringByAppendingPathComponent:name];
@@ -322,11 +320,25 @@ static BOOL FSIsTmpRootPath(NSString *path) {
 
 #pragma mark - Write file
 
+- (NSDictionary *)writeFileAtPath:(NSString *)path
+                          content:(NSString *)content
+                         encoding:(NSString *)encoding
+                            error:(NSString **)error {
+    return [self writeFileWithArgs:@{@"path": path ?: @"", @"content": content ?: @"",
+                                    @"encoding": encoding ?: @"utf8"} error:error];
+}
+
 - (NSDictionary *)writeFileWithArgs:(NSDictionary *)args
                               error:(NSString **)error {
     NSString *path = [args[@"path"] isKindOfClass:[NSString class]] ? args[@"path"] : nil;
     NSDictionary *approval = nil;
-    if (![self validateWritePath:path options:args approvalOut:&approval error:error]) {
+    NSMutableDictionary *policy = [args mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (IOSMCPRequireWriteApproval()) policy[@"require_approval"] = @YES;
+    if (IOSMCPPathSafetyEnabled()) {
+        policy[@"path_safety"] = @YES;
+        policy[@"allow_unsafe_path"] = @NO;
+    }
+    if (![self validateWritePath:path options:policy approvalOut:&approval error:error]) {
         if (approval) {
             if (error) *error = nil;
             return approval;
@@ -335,27 +347,6 @@ static BOOL FSIsTmpRootPath(NSString *path) {
     }
     NSString *content = [args[@"content"] isKindOfClass:[NSString class]] ? args[@"content"] : @"";
     NSString *encoding = [args[@"encoding"] isKindOfClass:[NSString class]] ? args[@"encoding"] : @"utf8";
-    return [self writeFileAtPath:path content:content encoding:encoding error:error];
-}
-
-- (NSDictionary *)writeFileAtPath:(NSString *)path
-                          content:(NSString *)content
-                         encoding:(NSString *)encoding
-                            error:(NSString **)error {
-    if (error) *error = nil;
-    if (path.length == 0) {
-        if (error) *error = @"path is required";
-        return nil;
-    }
-    NSDictionary *approval = nil;
-    if (![self validateWritePath:path options:@{} approvalOut:&approval error:error]) {
-        if (approval) {
-            if (error) *error = nil;
-            return approval;
-        }
-        return nil;
-    }
-    if (content == nil) content = @"";
 
     NSData *data = nil;
     if ([encoding isEqualToString:@"base64"]) {
@@ -365,7 +356,11 @@ static BOOL FSIsTmpRootPath(NSString *path) {
             return nil;
         }
     } else {
-        data = [content dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+        data = [content dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) {
+            if (error) *error = @"content cannot be encoded as UTF-8";
+            return nil;
+        }
     }
 
     NSString *resolved = FSResolvePath(path);
@@ -408,13 +403,18 @@ static BOOL FSIsTmpRootPath(NSString *path) {
         return nil;
     }
 
-    NSDictionary *attrs = [fm attributesOfItemAtPath:resolved error:NULL];
-    uint64_t totalSize = [attrs[NSFileSize] unsignedLongLongValue];
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:resolved];
     if (!fh) {
         if (error) *error = @"Cannot open file for reading";
         return nil;
     }
+    struct stat st;
+    if (fstat(fh.fileDescriptor, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        [fh closeFile];
+        if (error) *error = @"Cannot determine regular file size";
+        return nil;
+    }
+    uint64_t totalSize = (uint64_t)st.st_size;
     NSData *chunk = nil;
     @try {
         if (offset < totalSize) {
@@ -447,7 +447,7 @@ static BOOL FSIsTmpRootPath(NSString *path) {
         @"offset": @(offset),
         @"bytes_read": @(chunk.length),
         @"next_offset": @(nextOffset),
-        @"eof": @(nextOffset >= totalSize),
+        @"eof": @(chunk.length == 0 || nextOffset >= totalSize),
         @"encoding": encoding,
         @"content": content
     };
@@ -468,34 +468,43 @@ static BOOL FSIsTmpRootPath(NSString *path) {
     if (maxBytes > kFSHardMaxReadBytes) maxBytes = kFSHardMaxReadBytes;
 
     NSString *resolved = FSResolvePath(path);
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSDictionary *attrs = [fm attributesOfItemAtPath:resolved error:NULL];
-    if (!attrs) {
-        if (error) *error = [NSString stringWithFormat:@"File not found: %@", path];
-        return nil;
-    }
-    uint64_t totalSize = [attrs[NSFileSize] unsignedLongLongValue];
-    uint64_t startOffset = totalSize > maxBytes ? (totalSize - maxBytes) : 0;
-
     NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:resolved];
     if (!fh) {
         if (error) *error = @"Cannot open file";
         return nil;
     }
+    struct stat st;
+    if (fstat(fh.fileDescriptor, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        [fh closeFile];
+        if (error) *error = @"Cannot determine regular file size";
+        return nil;
+    }
+    uint64_t totalSize = (uint64_t)st.st_size;
+    uint64_t startOffset = totalSize > maxBytes ? totalSize - maxBytes : 0;
     NSData *tailData = nil;
     @try {
         [fh seekToFileOffset:startOffset];
-        tailData = [fh readDataToEndOfFile];
-    } @catch (NSException *e) {}
-    [fh closeFile];
+        tailData = [fh readDataOfLength:maxBytes];
+    } @catch (__unused NSException *e) {
+        tailData = nil;
+    } @finally { [fh closeFile]; }
+    if (!tailData) {
+        if (error) *error = @"Cannot read tail";
+        return nil;
+    }
 
     NSString *text = [[NSString alloc] initWithData:tailData ?: [NSData data] encoding:NSUTF8StringEncoding];
     if (!text) {
         text = [[NSString alloc] initWithData:tailData ?: [NSData data] encoding:NSISOLatin1StringEncoding] ?: @"";
     }
-    NSArray<NSString *> *allLines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSUInteger count = allLines.count;
-    NSArray<NSString *> *sliced = count > lines ? [allLines subarrayWithRange:NSMakeRange(count - lines, lines)] : allLines;
+    NSMutableArray<NSString *> *recent = [NSMutableArray array];
+    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
+                            options:NSStringEnumerationByLines | NSStringEnumerationReverse
+                         usingBlock:^(NSString *line, __unused NSRange part, __unused NSRange whole, BOOL *stop) {
+        [recent addObject:line ?: @""];
+        *stop = recent.count >= lines;
+    }];
+    NSArray *sliced = recent.reverseObjectEnumerator.allObjects;
 
     return @{
         @"path": path,
@@ -532,9 +541,14 @@ static BOOL FSIsTmpRootPath(NSString *path) {
 #pragma clang diagnostic pop
 
     uint64_t totalBytes = 0;
+    @try {
     while (YES) {
         @autoreleasepool {
             NSData *chunk = [fh readDataOfLength:64 * 1024];
+            if (!chunk) {
+                if (error) *error = @"Cannot read file for hashing";
+                return nil;
+            }
             if (!chunk.length) break;
             totalBytes += chunk.length;
             CC_SHA256_Update(&sha256Ctx, chunk.bytes, (CC_LONG)chunk.length);
@@ -545,7 +559,10 @@ static BOOL FSIsTmpRootPath(NSString *path) {
 #pragma clang diagnostic pop
         }
     }
-    [fh closeFile];
+    } @catch (NSException *exception) {
+        if (error) *error = exception.reason ?: @"Hash read failed";
+        return nil;
+    } @finally { [fh closeFile]; }
 
     unsigned char sha256Digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(sha256Digest, &sha256Ctx);
@@ -607,13 +624,10 @@ static BOOL FSCreateNativeZipArchive(NSString *sourcePath, NSString *zipPath) {
         NSString *rel = nil;
         while ((rel = [en nextObject])) {
             NSString *full = [sourcePath stringByAppendingPathComponent:rel];
-            BOOL childDir = NO;
-            if ([fm fileExistsAtPath:full isDirectory:&childDir] && !childDir) {
-                [filesToPack addObject:@{
-                    @"rel": [rootName stringByAppendingPathComponent:rel],
-                    @"full": full
-                }];
-            }
+            NSDictionary *attrs = en.fileAttributes;
+            if ([attrs[NSFileType] isEqual:NSFileTypeDirectory]) continue;
+            if (![attrs[NSFileType] isEqual:NSFileTypeRegular] || filesToPack.count >= 65534U) return NO;
+            [filesToPack addObject:@{@"rel": [rootName stringByAppendingPathComponent:rel], @"full": full}];
         }
     }
 
@@ -621,14 +635,28 @@ static BOOL FSCreateNativeZipArchive(NSString *sourcePath, NSString *zipPath) {
     NSMutableData *centralDir = [NSMutableData data];
     uint16_t entryCount = 0;
 
+    // Bound transient payload lifetime to each entry.
     for (NSDictionary *item in filesToPack) {
-        if (entryCount == 0xFFFF) break;
+        const NSUInteger budget = 64U * 1024U * 1024U;
+        @autoreleasepool {
         NSString *relPath = item[@"rel"];
         NSString *fullPath = item[@"full"];
-        NSData *rawData = [NSData dataWithContentsOfFile:fullPath options:NSDataReadingMappedIfSafe error:NULL];
-        if (!rawData) continue;
         NSData *nameData = [relPath dataUsingEncoding:NSUTF8StringEncoding];
-        if (!nameData.length || nameData.length > 0xFFFF) continue;
+        if (!nameData.length || nameData.length > UINT16_MAX) return NO;
+        NSUInteger fixed = zipData.length + centralDir.length + 30U + 46U + 22U + 2U * nameData.length;
+        if (fixed > budget) return NO;
+        NSUInteger available = budget - fixed;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:NULL];
+        if (![attrs[NSFileType] isEqual:NSFileTypeRegular] ||
+            [attrs[NSFileSize] unsignedLongLongValue] > available) return NO;
+        NSFileHandle *input = [NSFileHandle fileHandleForReadingAtPath:fullPath];
+        if (!input) return NO;
+        NSData *rawData = nil;
+        @try { rawData = [input readDataOfLength:available + 1U]; }
+        @catch (__unused NSException *e) { return NO; }
+        @finally { [input closeFile]; }
+        if (!rawData || rawData.length > available ||
+            rawData.length != [attrs[NSFileSize] unsignedLongLongValue]) return NO;
 
         uLong crc = crc32(0L, Z_NULL, 0);
         if (rawData.length > 0) {
@@ -673,6 +701,7 @@ static BOOL FSCreateNativeZipArchive(NSString *sourcePath, NSString *zipPath) {
         [centralDir appendData:nameData];
 
         entryCount++;
+        }
     }
 
     uint32_t cdOffset = (uint32_t)zipData.length;
@@ -753,36 +782,47 @@ static NSRegularExpression *FSCompileGlobOrRegex(NSString *pattern) {
         [fm createDirectoryAtPath:workDir withIntermediateDirectories:YES attributes:nil error:NULL];
         NSString *baseName = [[resolved lastPathComponent] stringByReplacingOccurrencesOfString:@" " withString:@"_"];
         if (!baseName.length) baseName = @"archive";
-        archivePath = [workDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%lld.zip", baseName, (long long)[[NSDate date] timeIntervalSince1970]]];
+        archivePath = [workDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@_%@.zip", baseName, [NSUUID UUID].UUIDString]];
+    }
+    NSString *source = resolved.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    NSString *dest = archivePath.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+    NSString *prefix = [source hasSuffix:@"/"] ? source : [source stringByAppendingString:@"/"];
+    NSDictionary *srcAttrs = [fm attributesOfItemAtPath:source error:NULL];
+    NSDictionary *dstAttrs = [fm attributesOfItemAtPath:dest error:NULL];
+    BOOL sameFile = [srcAttrs[NSFileSystemNumber] isEqual:dstAttrs[NSFileSystemNumber]] &&
+                    [srcAttrs[NSFileSystemFileNumber] isEqual:dstAttrs[NSFileSystemFileNumber]];
+    if (sameFile || [source isEqualToString:dest] || [dest hasPrefix:prefix]) {
+        if (error) *error = @"Archive destination must be outside its source";
+        return nil;
     }
     NSString *archiveParent = [archivePath stringByDeletingLastPathComponent];
     if (archiveParent.length) {
         [fm createDirectoryAtPath:archiveParent withIntermediateDirectories:YES attributes:nil error:NULL];
     }
-    [fm removeItemAtPath:archivePath error:NULL];
-
-    NSString *parentDir = [resolved stringByDeletingLastPathComponent];
-    NSString *targetName = [resolved lastPathComponent];
-    int status = -1;
-    NSString *out = nil;
-    if ([archivePath hasSuffix:@".tar.gz"] || [archivePath hasSuffix:@".tgz"]) {
-        out = MCPReadCommandOutput(@[@"tar", @"-czf", archivePath, @"-C", parentDir, targetName], 60.0, &status);
-    } else {
-        if (!FSCreateNativeZipArchive(resolved, archivePath)) {
-            out = MCPReadCommandOutput(@[@"zip", @"-r", @"-q", archivePath, resolved], 60.0, &status);
+    BOOL tar = [archivePath hasSuffix:@".tar.gz"] || [archivePath hasSuffix:@".tgz"];
+    NSString *stage = [archiveParent stringByAppendingPathComponent:
+        [[NSUUID UUID].UUIDString stringByAppendingString:tar ? @".tar.gz" : @".zip"]];
+    @try {
+        int status = -1;
+        NSString *out = nil;
+        if (tar) {
+            out = MCPReadCommandOutput(@[@"tar", @"-czf", stage, @"-C",
+                resolved.stringByDeletingLastPathComponent, @"--", resolved.lastPathComponent], 60.0, &status);
+        } else if (FSCreateNativeZipArchive(resolved, stage)) {
+            status = 0;
         } else {
-            status = 0;
+            out = MCPReadCommandOutput(@[@"zip", @"-r", @"-q", stage, resolved], 60.0, &status);
         }
-    }
-    if (![fm fileExistsAtPath:archivePath]) {
-        // Fallback to native zip if tar failed
-        if (FSCreateNativeZipArchive(resolved, archivePath)) {
-            status = 0;
+        NSDictionary *result = [fm attributesOfItemAtPath:stage error:NULL];
+        if (status != 0 || ![result[NSFileType] isEqual:NSFileTypeRegular] ||
+            ![result[NSFileSize] unsignedLongLongValue] ||
+            rename(stage.fileSystemRepresentation, archivePath.fileSystemRepresentation) != 0) {
+            if (error) *error = out.length ? out : @"Archive creation or publication failed";
+            return nil;
         }
-    }
-    if (![fm fileExistsAtPath:archivePath]) {
-        if (error) *error = [NSString stringWithFormat:@"Failed to create archive: %@", out ?: @"archive write failed"];
-        return nil;
+    } @finally {
+        if ([fm fileExistsAtPath:stage]) [fm removeItemAtPath:stage error:NULL];
     }
 
     NSDictionary *attrs = [fm attributesOfItemAtPath:archivePath error:NULL];
@@ -840,14 +880,13 @@ static NSRegularExpression *FSCompileGlobOrRegex(NSString *pattern) {
     for (NSString *searchRoot in rootsToSearch) {
         NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:searchRoot];
         NSString *rel = nil;
-        while ((rel = [enumerator nextObject]) && matches.count < maxResults) {
+        while (matches.count < maxResults && (rel = [enumerator nextObject])) {
             @autoreleasepool {
-                if ([seenRelPaths containsObject:rel]) continue;
-                NSUInteger depth = [[rel pathComponents] count];
-                if (depth > maxDepth) {
+                NSUInteger depth = rel.pathComponents.count;
+                if (depth >= maxDepth && [[enumerator fileAttributes][NSFileType] isEqual:NSFileTypeDirectory]) {
                     [enumerator skipDescendants];
-                    continue;
                 }
+                if (depth > maxDepth || [seenRelPaths containsObject:rel]) continue;
                 NSString *fileName = [rel lastPathComponent];
                 if (pattern.length) {
                     BOOL nameMatch = nameRegex

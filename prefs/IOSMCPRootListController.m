@@ -15,6 +15,10 @@
 @property (nonatomic, assign) BOOL serverRunning;
 @property (nonatomic, assign) BOOL serverControlBusy;
 @property (nonatomic, assign) NSUInteger serverStatusGeneration;
+@property (nonatomic, strong) NSURLSessionDataTask *healthTask;
+@property (nonatomic, assign) NSUInteger resetGeneration;
+@property (nonatomic, assign) BOOL resetPending;
+@property (nonatomic, assign) NSUInteger healthRequestID;
 @property (nonatomic, strong) UITapGestureRecognizer *keyboardDismissTapGesture;
 @property (nonatomic, weak) id<UITextFieldDelegate> originalPortTextFieldDelegate;
 
@@ -22,6 +26,8 @@
 - (void)configurePortTextField;
 - (void)dismissKeyboardFromTap:(UITapGestureRecognizer *)gestureRecognizer;
 - (void)fetchServerRunningOnPort:(uint16_t)port completion:(void (^)(BOOL running, NSError *error))completion;
+- (void)schedulePolls:(BOOL)running port:(uint16_t)port generation:(NSUInteger)generation;
+- (void)renderRunning:(BOOL)running port:(uint16_t)port error:(NSError *)error;
 - (void)installKeyboardDismissGestureIfNeeded;
 - (BOOL)isPortTextField:(UITextField *)textField;
 - (UILabel *)labelInView:(UIView *)view;
@@ -31,11 +37,19 @@
                             finalAttempt:(BOOL)finalAttempt;
 - (UITableViewCell *)portPreferenceCell;
 - (void)portTextFieldDidEndOnExit:(UITextField *)textField;
+- (NSData *)debugZipFromFiles:(NSArray<NSString *> *)files;
+- (void)shareLogText:(NSString *)shareText sourceCell:(UITableViewCell *)sourceCell;
+- (void)shareLogData:(NSData *)zipData sourceCell:(UITableViewCell *)sourceCell;
 - (void)respringButtonTapped:(id)sender;
 - (UITextField *)textFieldInView:(UIView *)view;
 - (void)updateVisibleFooterText:(NSString *)text forSpecifier:(PSSpecifier *)specifier;
 - (void)setServerControlBusyState:(BOOL)busy;
 
+- (void)finishResetUI:(PSSpecifier *)specifier;
+- (void)pollNetworkResetReceiptSince:(NSTimeInterval)triggerTs attempt:(NSInteger)attempt
+                          generation:(NSUInteger)generation specifier:(PSSpecifier *)specifier;
+- (void)consumeResetReceipt:(NSDictionary *)receipt since:(NSTimeInterval)triggerTs
+                    attempt:(NSInteger)attempt generation:(NSUInteger)generation specifier:(PSSpecifier *)specifier;
 @end
 
 static void IOSMCPAppendUInt16LE(NSMutableData *data, uint16_t value) {
@@ -161,6 +175,16 @@ static BOOL IOSMCPEnabledPreference(void) {
     });
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    ++self.serverStatusGeneration;
+    ++self.healthRequestID;
+    [self.healthTask cancel];
+    self.healthTask = nil;
+    ++self.resetGeneration;
+    if (self.resetPending) [self finishResetUI:[self specifierForID:@"resetNetworkRecoveryButton"]];
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self installKeyboardDismissGestureIfNeeded];
@@ -169,6 +193,7 @@ static BOOL IOSMCPEnabledPreference(void) {
 
 - (id)readPreferenceValue:(PSSpecifier *)specifier {
     NSString *key = [specifier propertyForKey:@"key"];
+    if ([key isEqualToString:IOS_MCP_WAN_BRIDGE_ENABLED_KEY]) return @(IOSMCPWanBridgeEnabled());
     if ([key isEqualToString:IOS_MCP_PORT_PREFERENCE_KEY]) {
         return [NSString stringWithFormat:@"%u", (unsigned int)IOSMCPConfiguredPort()];
     }
@@ -187,6 +212,7 @@ static BOOL IOSMCPEnabledPreference(void) {
             [key isEqualToString:IOS_MCP_PREFER_CELLULAR_KEY]) {
             [self postNotification:IOS_MCP_DARWIN_NOTIFICATION_WAN_RELOAD];
             [self refreshPromptText];
+            if ([key isEqualToString:IOS_MCP_WAN_BRIDGE_HOST_KEY]) [self reloadSpecifiers];
         }
         return;
     }
@@ -247,20 +273,7 @@ static BOOL IOSMCPEnabledPreference(void) {
                       buttonTitle:shouldStart ? IOSMCPLocalizedString(@"Starting...") : IOSMCPLocalizedString(@"Stopping...")
                     buttonEnabled:YES];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        [self pollServerStatusExpectingRunning:shouldStart
-                                          port:port
-                                    generation:generation
-                                  finalAttempt:NO];
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        [self pollServerStatusExpectingRunning:shouldStart
-                                          port:port
-                                    generation:generation
-                                  finalAttempt:YES];
-    });
+    [self schedulePolls:shouldStart port:port generation:generation];
 }
 
 - (void)copyPrompt:(PSSpecifier *)specifier {
@@ -294,22 +307,21 @@ static BOOL IOSMCPEnabledPreference(void) {
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *shareRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                               [NSString stringWithFormat:@"ios-mcp-debug-logs-%llu",
-                                (unsigned long long)([[NSDate date] timeIntervalSince1970] * 1000)]];
-        NSError *createError = nil;
-        if (![fm createDirectoryAtPath:shareRoot
-           withIntermediateDirectories:YES
-                            attributes:nil
-                                 error:&createError]) {
+        NSMutableArray<NSString *> *sources = [NSMutableArray array];
+        for (NSString *path in paths) {
+            BOOL directory = NO;
+            if ([fm fileExistsAtPath:path isDirectory:&directory] && !directory) [sources addObject:path];
+        }
+        NSData *zip = [self debugZipFromFiles:sources];
+        if (zip.length) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Share")
-                                 message:createError.localizedDescription ?: IOSMCPLocalizedString(@"Unable to prepare the debug log files.")];
+                if (!self.viewIfLoaded.window || self.presentedViewController) return;
+                [self deselectSpecifier:specifier];
+                [self shareLogData:zip sourceCell:[self cachedCellForSpecifier:specifier]];
             });
             return;
         }
-
-        __block BOOL hasLogFile = NO;
+        BOOL hasLogFile = NO;
         NSMutableString *report = [NSMutableString stringWithString:
                                    IOSMCPLocalizedString(@"iOS MCP Debug Logs\n"
                                    @"Exported from iOS MCP Settings to troubleshoot service startup, HTTP requests, MCP tool calls, timing, and errors.\n\n")];
@@ -349,25 +361,9 @@ static BOOL IOSMCPEnabledPreference(void) {
              body ?: @""];
         }
 
-        NSString *destinationPath = [shareRoot stringByAppendingPathComponent:@"ios-mcp-debug-log.txt"];
-        NSError *writeError = nil;
-        BOOL wroteReport = [report writeToFile:destinationPath
-                                    atomically:YES
-                                      encoding:NSUTF8StringEncoding
-                                         error:&writeError];
-
-        // Package the raw log files into a zip archive for sharing.
-        NSMutableArray<NSString *> *zipSources = [NSMutableArray array];
-        for (NSDictionary<NSString *, NSString *> *entry in logFiles) {
-            BOOL isDir = NO;
-            if ([fm fileExistsAtPath:entry[@"path"] isDirectory:&isDir] && !isDir) {
-                [zipSources addObject:entry[@"path"]];
-            }
-        }
-        NSString *zipPath = [shareRoot stringByAppendingPathComponent:@"ios-mcp-debug-logs.zip"];
-        BOOL zipped = zipSources.count > 0 && [self buildZipAtPath:zipPath fromFiles:zipSources];
-
+        NSString *fallback = [report copy];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.viewIfLoaded.window || self.presentedViewController) return;
             if (!hasLogFile) {
                 [self showAlertWithTitle:IOSMCPLocalizedString(@"No Logs")
                                  message:IOSMCPLocalizedString(@"There are no debug log files to share yet.")];
@@ -377,42 +373,15 @@ static BOOL IOSMCPEnabledPreference(void) {
             UITableViewCell *sourceCell = [self cachedCellForSpecifier:specifier];
             [self deselectSpecifier:specifier];
 
-            if (zipped) {
-                NSURL *zipURL = [NSURL fileURLWithPath:zipPath];
-                [MCPLogger log:@"prefs_share_debug_logs prepared_zip file=%@ path=%@ files=%lu bytes=%llu",
-                 zipPath.lastPathComponent ?: @"ios-mcp-debug-logs.zip",
-                 zipPath,
-                 (unsigned long)zipSources.count,
-                 (unsigned long long)[[NSData dataWithContentsOfFile:zipPath] length]];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                               dispatch_get_main_queue(), ^{
-                    [self presentDebugLogShareSheetWithZipURL:zipURL sourceCell:sourceCell];
-                });
-                return;
-            }
-
-            if (!wroteReport) {
-                [self showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Share")
-                                 message:writeError.localizedDescription ?: IOSMCPLocalizedString(@"Unable to prepare the debug log files.")];
-                return;
-            }
-
-            NSURL *reportURL = [NSURL fileURLWithPath:destinationPath];
-            [MCPLogger log:@"prefs_share_debug_logs prepared file=%@ bytes=%llu",
-             destinationPath.lastPathComponent ?: @"ios-mcp-debug-log.txt",
-             (unsigned long long)[[NSData dataWithContentsOfFile:destinationPath] length]];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                           dispatch_get_main_queue(), ^{
-                [self presentDebugLogShareSheetWithURL:reportURL sourceCell:sourceCell];
-            });
+            [self shareLogText:fallback sourceCell:sourceCell];
         });
     });
 }
 
 // Built-in minimal ZIP writer using store mode.
-- (BOOL)buildZipAtPath:(NSString *)zipPath fromFiles:(NSArray<NSString *> *)files {
-    if (zipPath.length == 0 || files.count == 0) {
-        return NO;
+- (NSData *)debugZipFromFiles:(NSArray<NSString *> *)files {
+    if (!files.count) {
+        return nil;
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -431,7 +400,7 @@ static BOOL IOSMCPEnabledPreference(void) {
             [MCPLogger log:@"prefs_share_debug_logs zip_read_failed path=%@ error=%@",
              sourcePath,
              readError.localizedDescription ?: @"unknown"];
-            return NO;
+            return nil;
         }
 
         NSString *entryName = sourcePath.lastPathComponent ?: @"ios-mcp.log";
@@ -440,14 +409,14 @@ static BOOL IOSMCPEnabledPreference(void) {
             [MCPLogger log:@"prefs_share_debug_logs zip_invalid_entry_name path=%@ entry=%@",
              sourcePath,
              entryName ?: @"<nil>"];
-            return NO;
+            return nil;
         }
 
         if (fileData.length > UINT32_MAX || zipData.length > UINT32_MAX) {
             [MCPLogger log:@"prefs_share_debug_logs zip_file_too_large path=%@ bytes=%llu",
              sourcePath,
              (unsigned long long)fileData.length];
-            return NO;
+            return nil;
         }
 
         uint32_t crc = IOSMCPCRC32(fileData);
@@ -477,15 +446,15 @@ static BOOL IOSMCPEnabledPreference(void) {
     }
 
     if (centralEntries.count == 0) {
-        [MCPLogger log:@"prefs_share_debug_logs zip_no_sources path=%@", zipPath];
-        return NO;
+        [MCPLogger log:@"prefs_share_debug_logs zip_no_sources"];
+        return nil;
     }
 
     if (centralEntries.count > UINT16_MAX || zipData.length > UINT32_MAX) {
         [MCPLogger log:@"prefs_share_debug_logs zip_too_large entries=%lu bytes=%llu",
          (unsigned long)centralEntries.count,
          (unsigned long long)zipData.length];
-        return NO;
+        return nil;
     }
 
     uint32_t centralOffset = (uint32_t)zipData.length;
@@ -519,7 +488,7 @@ static BOOL IOSMCPEnabledPreference(void) {
         [MCPLogger log:@"prefs_share_debug_logs zip_too_large entries=%lu bytes=%llu",
          (unsigned long)centralEntries.count,
          (unsigned long long)zipData.length];
-        return NO;
+        return nil;
     }
 
     uint32_t centralSize = (uint32_t)(zipData.length - centralOffset);
@@ -532,22 +501,7 @@ static BOOL IOSMCPEnabledPreference(void) {
     IOSMCPAppendUInt32LE(zipData, centralOffset);
     IOSMCPAppendUInt16LE(zipData, 0);
 
-    NSError *writeError = nil;
-    if (![zipData writeToFile:zipPath options:NSDataWritingAtomic error:&writeError]) {
-        [MCPLogger log:@"prefs_share_debug_logs zip_write_failed path=%@ error=%@",
-         zipPath,
-         writeError.localizedDescription ?: @"unknown"];
-        return NO;
-    }
-
-    BOOL ok = [[NSFileManager defaultManager] fileExistsAtPath:zipPath];
-    unsigned long long bytes = ok ? (unsigned long long)[[NSData dataWithContentsOfFile:zipPath] length] : 0;
-    [MCPLogger log:@"prefs_share_debug_logs zip_done ok=%@ files=%lu bytes=%llu path=%@",
-     ok ? @"yes" : @"no",
-     (unsigned long)centralEntries.count,
-     bytes,
-     zipPath];
-    return ok;
+    return zipData;
 }
 
 - (void)deselectSpecifier:(PSSpecifier *)specifier {
@@ -607,16 +561,7 @@ static BOOL IOSMCPEnabledPreference(void) {
     }];
 }
 
-- (void)presentDebugLogShareSheetWithURL:(NSURL *)reportURL sourceCell:(UITableViewCell *)sourceCell {
-    if (!reportURL) {
-        [self showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Share") message:IOSMCPLocalizedString(@"Unable to prepare the debug log files.")];
-        return;
-    }
-
-    // Share the in-process text payload rather than a file URL to avoid cross-sandbox file coordination deadlocks in Preferences.app.
-    NSString *shareText = [NSString stringWithContentsOfURL:reportURL
-                                                   encoding:NSUTF8StringEncoding
-                                                      error:NULL];
+- (void)shareLogText:(NSString *)shareText sourceCell:(UITableViewCell *)sourceCell {
     if (shareText.length == 0) {
         [self showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Share") message:IOSMCPLocalizedString(@"Unable to read the debug log contents.")];
         return;
@@ -661,9 +606,7 @@ static BOOL IOSMCPEnabledPreference(void) {
     }];
 }
 
-- (void)presentDebugLogShareSheetWithZipURL:(NSURL *)zipURL sourceCell:(UITableViewCell *)sourceCell {
-    // Share the ZIP archive via in-memory NSItemProvider data representation.
-    NSData *zipData = zipURL ? [NSData dataWithContentsOfURL:zipURL] : nil;
+- (void)shareLogData:(NSData *)zipData sourceCell:(UITableViewCell *)sourceCell {
     if (zipData.length == 0) {
         [self showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Share") message:IOSMCPLocalizedString(@"Unable to read the debug log archive.")];
         return;
@@ -723,16 +666,23 @@ static BOOL IOSMCPEnabledPreference(void) {
 }
 
 - (void)clearDebugLogs:(PSSpecifier *)specifier {
-    NSError *error = nil;
-    if ([MCPLogger clearLogsWithError:&error]) {
-        [self showAlertWithTitle:IOSMCPLocalizedString(@"Logs Cleared")
-                         message:IOSMCPLocalizedString(@"The debug log files have been cleared.")];
-        [self refreshDebugLogFooter];
-        return;
-    }
-
-    [self showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Clear Logs")
-                     message:error.localizedDescription ?: IOSMCPLocalizedString(@"Unable to clear the debug log files.")];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSError *error = nil;
+        BOOL ok = [MCPLogger clearLogsWithError:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) controller = weakSelf;
+            if (!controller.viewIfLoaded.window || controller.presentedViewController) return;
+            if (ok) {
+                [controller showAlertWithTitle:IOSMCPLocalizedString(@"Logs Cleared")
+                                        message:IOSMCPLocalizedString(@"The debug log files have been cleared.")];
+                [controller refreshDebugLogFooter];
+            } else {
+                [controller showAlertWithTitle:IOSMCPLocalizedString(@"Unable to Clear Logs")
+                                        message:error.localizedDescription ?: IOSMCPLocalizedString(@"Unable to clear the debug log files.")];
+            }
+        });
+    });
 }
 
 - (void)respringButtonTapped:(id)sender {
@@ -770,6 +720,29 @@ static BOOL IOSMCPEnabledPreference(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)schedulePolls:(BOOL)running port:(uint16_t)port generation:(NSUInteger)generation {
+    __weak typeof(self) weakSelf = self;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int64_t delay = (attempt == 0 ? 1LL : 3LL) * (int64_t)NSEC_PER_SEC;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+            [weakSelf pollServerStatusExpectingRunning:running port:port
+                                           generation:generation finalAttempt:attempt == 1];
+        });
+    }
+}
+
+- (void)renderRunning:(BOOL)running port:(uint16_t)port error:(NSError *)error {
+    self.serverRunning = running;
+    NSString *stoppedText = (error.code == NSURLErrorTimedOut)
+        ? [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: No response on port %u"), (unsigned int)port]
+        : [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: Stopped (port %u)"), (unsigned int)port];
+    [self updateControlStatusText:running ? [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: Running (port %u)"), (unsigned int)port]
+                                         : stoppedText
+                      buttonTitle:running ? IOSMCPLocalizedString(@"Stop iOS MCP") : IOSMCPLocalizedString(@"Start iOS MCP")
+                    buttonEnabled:YES];
+    [self setServerControlBusyState:NO];
+}
+
 - (void)refreshServerStatus {
     NSUInteger generation = ++self.serverStatusGeneration;
     uint16_t port = IOSMCPConfiguredPort();
@@ -777,19 +750,13 @@ static BOOL IOSMCPEnabledPreference(void) {
     __weak typeof(self) weakSelf = self;
     [self fetchServerRunningOnPort:port completion:^(BOOL running, NSError *error) {
         __strong typeof(weakSelf) self = weakSelf;
-        if (!self || generation != self.serverStatusGeneration || port != IOSMCPConfiguredPort()) {
+        if (!self || generation != self.serverStatusGeneration) return;
+        if (port != IOSMCPConfiguredPort()) {
+            [self refreshServerStatus];
             return;
         }
 
-        self.serverRunning = running;
-        NSString *stoppedText = (error.code == NSURLErrorTimedOut)
-            ? [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: No response on port %u"), (unsigned int)port]
-            : [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: Stopped (port %u)"), (unsigned int)port];
-        [self updateControlStatusText:running ? [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: Running (port %u)"), (unsigned int)port]
-                                             : stoppedText
-                          buttonTitle:running ? IOSMCPLocalizedString(@"Stop iOS MCP") : IOSMCPLocalizedString(@"Start iOS MCP")
-                        buttonEnabled:YES];
-        [self setServerControlBusyState:NO];
+        [self renderRunning:running port:port error:error];
     }];
 }
 
@@ -803,33 +770,43 @@ static BOOL IOSMCPEnabledPreference(void) {
     configuration.timeoutIntervalForRequest = 5.0;
     configuration.timeoutIntervalForResource = 6.0;
 
+    NSUInteger requestID = ++self.healthRequestID;
+    [self.healthTask cancel];
+    __weak typeof(self) weakSelf = self;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
     NSURLSessionDataTask *task = [session dataTaskWithRequest:request
                                             completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        BOOL running = [self isHealthyServerResponseData:data response:response error:error];
+        BOOL running = [weakSelf isHealthyServerResponseData:data response:response error:error];
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner || requestID != owner.healthRequestID) return;
+            owner.healthTask = nil;
             if (completion) {
                 completion(running, error);
             }
         });
-
-        [session finishTasksAndInvalidate];
     }];
+    self.healthTask = task;
     [task resume];
+    [session finishTasksAndInvalidate];
 }
 
 - (void)pollServerStatusExpectingRunning:(BOOL)expectedRunning
                                     port:(uint16_t)port
                               generation:(NSUInteger)generation
                             finalAttempt:(BOOL)finalAttempt {
-    if (generation != self.serverStatusGeneration || port != IOSMCPConfiguredPort()) {
+    if (generation != self.serverStatusGeneration) return;
+    if (port != IOSMCPConfiguredPort()) {
+        [self refreshServerStatus];
         return;
     }
 
     __weak typeof(self) weakSelf = self;
     [self fetchServerRunningOnPort:port completion:^(BOOL running, NSError *error) {
         __strong typeof(weakSelf) self = weakSelf;
-        if (!self || generation != self.serverStatusGeneration || port != IOSMCPConfiguredPort()) {
+        if (!self || generation != self.serverStatusGeneration) return;
+        if (port != IOSMCPConfiguredPort()) {
+            [self refreshServerStatus];
             return;
         }
         if (running != expectedRunning && !finalAttempt) {
@@ -839,15 +816,7 @@ static BOOL IOSMCPEnabledPreference(void) {
         // Finalizing invalidates the fallback poll that has not fired yet, or
         // any slower request from the same toggle operation.
         self.serverStatusGeneration++;
-        self.serverRunning = running;
-        NSString *stoppedText = (error.code == NSURLErrorTimedOut)
-            ? [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: No response on port %u"), (unsigned int)port]
-            : [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: Stopped (port %u)"), (unsigned int)port];
-        [self updateControlStatusText:running ? [NSString stringWithFormat:IOSMCPLocalizedString(@"Status: Running (port %u)"), (unsigned int)port]
-                                             : stoppedText
-                          buttonTitle:running ? IOSMCPLocalizedString(@"Stop iOS MCP") : IOSMCPLocalizedString(@"Start iOS MCP")
-                        buttonEnabled:YES];
-        [self setServerControlBusyState:NO];
+        [self renderRunning:running port:port error:error];
     }];
 }
 
@@ -872,20 +841,7 @@ static BOOL IOSMCPEnabledPreference(void) {
     // when an asynchronous dispatch-source cancellation has closed the old fd.
     [self postNotification:IOS_MCP_DARWIN_NOTIFICATION_START];
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        [self pollServerStatusExpectingRunning:YES
-                                          port:newPort
-                                    generation:generation
-                                  finalAttempt:NO];
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3000 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-        [self pollServerStatusExpectingRunning:YES
-                                          port:newPort
-                                    generation:generation
-                                  finalAttempt:YES];
-    });
+    [self schedulePolls:YES port:newPort generation:generation];
 }
 
 - (void)configurePortTextField {
@@ -1231,12 +1187,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 
 - (NSString *)codexPrompt {
     NSString *promptFormat = IOSMCPLocalizedString(@"MCP_PROMPT");
-    NSString *basePrompt = [NSString stringWithFormat:
-                            promptFormat,
-                            IOSMCPServiceURLString(),
-                            IOSMCPHealthURLString()];
     NSDictionary *net = IOSMCPNetworkInterfacesSummary();
     uint16_t port = IOSMCPConfiguredPort();
+    NSString *base = [NSString stringWithFormat:@"http://%@:%u", IOSMCPAddressFromSummary(net), (unsigned int)port];
+    NSString *basePrompt = [NSString stringWithFormat:promptFormat,
+        [base stringByAppendingString:@"/mcp"], [base stringByAppendingString:@"/health"]];
+    NSString *cellName = net[@"cellular_interface"] ?: @"pdp_ip0";
     NSString *wifiIp = [net[@"wifi_ipv4"] isKindOfClass:NSString.class] ? net[@"wifi_ipv4"] : @"";
     NSString *cellIpv4 = [net[@"cellular_ipv4"] isKindOfClass:NSString.class] ? net[@"cellular_ipv4"] : @"";
     NSString *cellIpv6 = [net[@"cellular_ipv6"] isKindOfClass:NSString.class] ? net[@"cellular_ipv6"] : @"";
@@ -1249,10 +1205,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [extra appendFormat:@"\n- Wi-Fi (en0): http://%@:%u/mcp", wifiIp, (unsigned int)port];
     }
     if (cellIpv4.length > 0 && ![cellIpv4 hasPrefix:@"192.0.0."]) {
-        [extra appendFormat:@"\n- Cellular IPv4 (pdp_ip0): http://%@:%u/mcp", cellIpv4, (unsigned int)port];
+        [extra appendFormat:@"\n- Cellular IPv4 (%@): http://%@:%u/mcp", cellName, cellIpv4, (unsigned int)port];
     }
     if (cellIpv6.length > 0) {
-        [extra appendFormat:@"\n- Cellular IPv6 (pdp_ip0): http://[%@]:%u/mcp", cellIpv6, (unsigned int)port];
+        [extra appendFormat:@"\n- Cellular IPv6 (%@): http://[%@]:%u/mcp", cellName, cellIpv6, (unsigned int)port];
     }
     if (vpnIp.length > 0) {
         [extra appendFormat:@"\n- Tailscale/VPN (utun): http://%@:%u/mcp", vpnIp, (unsigned int)port];
@@ -1268,42 +1224,67 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         jbroot(@"/var/mobile/Library/ios-mcp/last_network_reset.json") ?: @"",
         @"/var/mobile/Library/ios-mcp/last_network_reset.json"
     ];
+    NSDictionary *newest = nil;
     for (NSString *path in paths) {
         if (!path.length) continue;
         NSData *data = [NSData dataWithContentsOfFile:path];
         if (!data.length) continue;
-        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if ([parsed isKindOfClass:[NSDictionary class]]) {
-            return parsed;
-        }
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![parsed isKindOfClass:NSDictionary.class] || ![parsed[@"action"] isEqual:@"reset_network"] ||
+            ![parsed[@"timestamp"] isKindOfClass:NSNumber.class]) continue;
+        if (!newest || [parsed[@"timestamp"] doubleValue] > [newest[@"timestamp"] doubleValue]) newest = parsed;
     }
-    return nil;
+    return newest;
 }
 
-- (void)pollNetworkResetReceiptSince:(NSTimeInterval)triggerTs
-                             attempt:(NSInteger)attempt
-                           specifier:(PSSpecifier *)specifier {
-    NSDictionary *receipt = [self readLatestNetworkResetReceipt];
-    NSTimeInterval ts = [receipt[@"timestamp"] respondsToSelector:@selector(doubleValue)] ? [receipt[@"timestamp"] doubleValue] : 0.0;
-    if (receipt && ts >= (triggerTs - 1.5)) {
-        NSString *defaultLabel = IOSMCPLocalizedString(@"Reset Wi-Fi / Cellular & Kill Tasks");
-        if (specifier) {
-            specifier.name = defaultLabel;
-            [specifier setProperty:defaultLabel forKey:PSTitleKey];
-            [specifier setProperty:@YES forKey:PSEnabledKey];
-            [self reloadSpecifier:specifier animated:NO];
-        }
+- (void)finishResetUI:(PSSpecifier *)specifier {
+    self.resetPending = NO;
+    if (!specifier) return;
+    NSString *title = IOSMCPLocalizedString(@"Reset Wi-Fi / Cellular & Kill Tasks");
+    specifier.name = title;
+    [specifier setProperty:title forKey:PSTitleKey];
+    [specifier setProperty:@YES forKey:PSEnabledKey];
+    [self reloadSpecifier:specifier animated:NO];
+}
+
+- (void)pollNetworkResetReceiptSince:(NSTimeInterval)triggerTs attempt:(NSInteger)attempt
+                          generation:(NSUInteger)generation specifier:(PSSpecifier *)specifier {
+    if (!self.resetPending || generation != self.resetGeneration) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *receipt = [weakSelf readLatestNetworkResetReceipt];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf consumeResetReceipt:receipt since:triggerTs attempt:attempt
+                              generation:generation specifier:specifier];
+        });
+    });
+}
+
+- (void)consumeResetReceipt:(NSDictionary *)receipt since:(NSTimeInterval)triggerTs
+                    attempt:(NSInteger)attempt generation:(NSUInteger)generation specifier:(PSSpecifier *)specifier {
+    if (!self.resetPending || generation != self.resetGeneration) return;
+    if (receipt && [receipt[@"timestamp"] doubleValue] >= triggerTs) {
+        [self finishResetUI:specifier];
         [self reloadSpecifiers];
         [self refreshPromptText];
         [self refreshServerStatus];
+        if (receipt[@"ok"] && ![receipt[@"ok"] isEqual:@YES]) {
+            [self showAlertWithTitle:IOSMCPLocalizedString(@"Network Reset Incomplete") message:IOSMCPLocalizedString(@"One or more recovery steps failed.")];
+            return;
+        }
 
-        NSInteger proxiesCleared = [receipt[@"proxies_cleared_count"] integerValue];
-        NSInteger pinsCleared = [receipt[@"app_pins_cleared"] integerValue];
-        NSInteger enginesUnloaded = [receipt[@"engines_unloaded_count"] integerValue];
-        NSInteger tasksStopped = [receipt[@"watchdogs_cleared"] integerValue] + [receipt[@"detached_tasks_stopped"] integerValue];
-        NSDictionary *cell = [receipt[@"cellular"] isKindOfClass:[NSDictionary class]] ? receipt[@"cellular"] : @{};
-        BOOL wifiOn = [cell[@"wifi_enabled"] boolValue];
-        BOOL apOff = ![cell[@"airplane_mode"] boolValue];
+        NSInteger (^count)(NSString *) = ^NSInteger(NSString *key) {
+            id value = receipt[key];
+            return [value isKindOfClass:NSNumber.class] ? MAX(0, [value integerValue]) : 0;
+        };
+        NSInteger proxiesCleared = count(@"proxies_cleared_count");
+        NSInteger pinsCleared = count(@"app_pins_cleared");
+        NSInteger enginesUnloaded = count(@"engines_unloaded_count");
+        NSInteger tasksStopped = count(@"watchdogs_cleared");
+        tasksStopped += MIN(NSIntegerMax - tasksStopped, count(@"detached_tasks_stopped"));
+        NSDictionary *cell = [receipt[@"cellular"] isKindOfClass:NSDictionary.class] ? receipt[@"cellular"] : @{};
+        BOOL wifiOn = [cell[@"wifi_enabled"] isEqual:@YES];
+        BOOL apOff = [cell[@"airplane_mode"] isEqual:@NO];
 
         NSString *msg = [NSString stringWithFormat:
                          IOSMCPLocalizedString(@"Network and MCP tasks reset.\n\n- Stuck proxies cleared: %ld\n- App egress pins cleared: %ld\n- Injected app hooks unloaded: %ld\n- Background tasks/watchdogs stopped: %ld\n- Wi-Fi: %@  |  Airplane Mode: %@"),
@@ -1317,27 +1298,24 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return;
     }
 
-    if (attempt >= 20) {
-        NSString *defaultLabel = IOSMCPLocalizedString(@"Reset Wi-Fi / Cellular & Kill Tasks");
-        if (specifier) {
-            specifier.name = defaultLabel;
-            [specifier setProperty:defaultLabel forKey:PSTitleKey];
-            [specifier setProperty:@YES forKey:PSEnabledKey];
-            [self reloadSpecifier:specifier animated:NO];
-        }
+    if (attempt >= 150) {
+        [self finishResetUI:specifier];
         [self showAlertWithTitle:IOSMCPLocalizedString(@"Reset Signal Sent")
                          message:IOSMCPLocalizedString(@"The recovery signal was sent to SpringBoard. If networking is still unresponsive, tap Respring in the top-right corner.")];
         return;
     }
 
+    __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
-        [self pollNetworkResetReceiptSince:triggerTs attempt:attempt + 1 specifier:specifier];
+        [weakSelf pollNetworkResetReceiptSince:triggerTs attempt:attempt + 1 generation:generation specifier:specifier];
     });
 }
 
 - (void)resetNetworkAndTasks:(PSSpecifier *)specifier {
     [self deselectSpecifier:specifier];
+    if (self.resetPending || self.presentedViewController) return;
+    NSUInteger confirmation = self.resetGeneration;
     UIAlertController *confirm = [UIAlertController alertControllerWithTitle:IOSMCPLocalizedString(@"Reset Wi-Fi / Cellular & Kill Tasks?")
                                                                      message:IOSMCPLocalizedString(@"This clears stuck Wi-Fi HTTP/HTTPS proxies, turns Airplane Mode off, restores Wi-Fi & Cellular Data, stops WAN/rotation tasks and watchdogs, clears all per-app egress pins, and unloads lingering AI-injected app hooks.")
                                                               preferredStyle:UIAlertControllerStyleAlert];
@@ -1349,7 +1327,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                                                 style:UIAlertActionStyleDestructive
                                               handler:^(__unused UIAlertAction *action) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf.resetPending || confirmation != strongSelf.resetGeneration) return;
+        strongSelf.resetPending = YES;
+        NSUInteger generation = ++strongSelf.resetGeneration;
         NSTimeInterval triggerTs = [[NSDate date] timeIntervalSince1970];
         if (specifier) {
             NSString *busyLabel = IOSMCPLocalizedString(@"Resetting Network & Tasks...");
@@ -1361,7 +1341,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [strongSelf postNotification:IOS_MCP_DARWIN_NOTIFICATION_RESET_NETWORK];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
-            [strongSelf pollNetworkResetReceiptSince:triggerTs attempt:0 specifier:specifier];
+            [weakSelf pollNetworkResetReceiptSince:triggerTs attempt:0 generation:generation specifier:specifier];
         });
     }]];
     [self presentViewController:confirm animated:YES completion:nil];

@@ -7,6 +7,7 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <math.h>
 #import <mach-o/dyld.h>
 #import <netinet/in.h>
 #import <objc/message.h>
@@ -19,6 +20,7 @@
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <sys/un.h>
+#import <sys/time.h>
 #import <sys/wait.h>
 #import <unistd.h>
 
@@ -142,28 +144,47 @@ static void MCPHandleOCRStreamSession(int clientFD) {
     }
 
     int yes = 1;
-    setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-    setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
-    fcntl(diag[0], F_SETFL, O_NONBLOCK);
+    int flags = fcntl(pair[0], F_GETFL);
+    int peerFlags = fcntl(clientFD, F_GETFL);
+    if (flags < 0 || peerFlags < 0 ||
+        setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0 ||
+        fcntl(diag[0], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(pair[0], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(pair[0]); close(pair[1]); close(diag[0]); close(diag[1]);
+        uint32_t zero = 0;
+        MCPWriteAll(clientFD, &zero, sizeof(zero));
+        close(clientFD);
+        return;
+    }
     fcntl(diag[0], F_SETFD, FD_CLOEXEC);
     fcntl(diag[1], F_SETFD, FD_CLOEXEC);
     fcntl(pair[0], F_SETFD, FD_CLOEXEC);
     fcntl(pair[1], F_SETFD, FD_CLOEXEC);
 
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, diag[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, diag[0]);
-    posix_spawn_file_actions_addclose(&actions, diag[1]);
-    posix_spawn_file_actions_addclose(&actions, pair[0]);
-    posix_spawn_file_actions_addclose(&actions, pair[1]);
+    int actionError = posix_spawn_file_actions_init(&actions);
+    BOOL haveActions = actionError == 0;
+    if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, pair[1], STDIN_FILENO);
+    if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, pair[1], STDOUT_FILENO);
+    if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, diag[1], STDERR_FILENO);
+    if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, diag[0]);
+    if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, diag[1]);
+    if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, pair[0]);
+    if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, pair[1]);
+    if (actionError) {
+        if (haveActions) posix_spawn_file_actions_destroy(&actions);
+        close(pair[0]); close(pair[1]); close(diag[0]); close(diag[1]);
+        uint32_t zero = 0;
+        MCPWriteAll(clientFD, &zero, sizeof(zero));
+        close(clientFD);
+        return;
+    }
 
     posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
+    int status = posix_spawnattr_init(&attr);
+    BOOL haveAttr = status == 0;
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    if (!status) status = posix_spawnattr_setflags(&attr, (short)POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
 
     char *argv[] = {
@@ -174,8 +195,8 @@ static void MCPHandleOCRStreamSession(int clientFD) {
     };
     char *env[] = {"PATH=/usr/bin:/bin", "LANG=en_US.UTF-8", NULL};
     pid_t workerPid = -1;
-    int status = posix_spawn(&workerPid, workerPath.fileSystemRepresentation, &actions, &attr, argv, env);
-    posix_spawnattr_destroy(&attr);
+    if (!status) status = posix_spawn(&workerPid, workerPath.fileSystemRepresentation, &actions, &attr, argv, env);
+    if (haveAttr) posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     close(pair[1]);
     close(diag[1]);
@@ -190,7 +211,8 @@ static void MCPHandleOCRStreamSession(int clientFD) {
     }
 
     uint32_t netPid = htonl((uint32_t)workerPid);
-    if (!MCPWriteAll(clientFD, &netPid, sizeof(netPid))) {
+    if (!MCPWriteAll(clientFD, &netPid, sizeof(netPid)) ||
+        fcntl(clientFD, F_SETFL, peerFlags | O_NONBLOCK) < 0) {
         close(pair[0]);
         close(diag[0]);
         close(clientFD);
@@ -200,41 +222,50 @@ static void MCPHandleOCRStreamSession(int clientFD) {
         return;
     }
 
-    uint8_t buf[16384];
-    uint8_t drainBuf[1024];
-    while (1) {
-        struct pollfd pfd[3];
-        pfd[0].fd = clientFD;
-        pfd[0].events = POLLIN;
-        pfd[0].revents = 0;
-        pfd[1].fd = pair[0];
-        pfd[1].events = POLLIN;
-        pfd[1].revents = 0;
-        pfd[2].fd = diag[0];
-        pfd[2].events = POLLIN;
-        pfd[2].revents = 0;
-
-        int ready = poll(pfd, 3, 1000);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            break;
+    int fd[2] = {clientFD, pair[0]};
+    uint8_t buf[2][16384], discard[4096];
+    size_t used[2] = {0, 0}, off[2] = {0, 0};
+    NSTimeInterval until[2] = {0, 0};
+    NSProcessInfo *timer = [NSProcessInfo processInfo];
+    BOOL running = YES, diagnostics = YES;
+    while (running) {
+        struct pollfd f[3] = {{0}};
+        for (int i = 0; i < 2; ++i) {
+            if (!used[i]) f[i].events |= POLLIN;
+            if (used[1-i]) f[i].events |= POLLOUT;
+            f[i].fd = f[i].events ? fd[i] : -1;
+            if (used[i] && timer.systemUptime >= until[i]) running = NO;
         }
-        if (pfd[2].revents & POLLIN) {
-            while (read(diag[0], drainBuf, sizeof(drainBuf)) > 0) {}
+        if (!running) break;
+        f[2].fd = diagnostics ? diag[0] : -1;
+        f[2].events = POLLIN;
+        int ready = poll(f, 3, 1000);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) break;
+        if (f[2].revents) {
+            ssize_t n = read(diag[0], discard, sizeof(discard));
+            if (!n || (n < 0 && errno != EINTR && errno != EAGAIN)) diagnostics = NO;
         }
-        if (pfd[0].revents & POLLIN) {
-            ssize_t n = read(clientFD, buf, sizeof(buf));
-            if (n <= 0) break;
-            if (!MCPWriteAll(pair[0], buf, (size_t)n)) break;
-        } else if (pfd[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            break;
-        }
-        if (pfd[1].revents & POLLIN) {
-            ssize_t n = read(pair[0], buf, sizeof(buf));
-            if (n <= 0) break;
-            if (!MCPWriteAll(clientFD, buf, (size_t)n)) break;
-        } else if (pfd[1].revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            break;
+        for (int i = 0; running && i < 2; ++i) {
+            int j = 1-i;
+            short events = f[i].revents;
+            if (events & (POLLERR | POLLNVAL)) { running = NO; break; }
+            if ((events & POLLOUT) && used[j]) {
+                ssize_t n = write(fd[i], buf[j] + off[j], used[j]);
+                if (n > 0) {
+                    off[j] += (size_t)n;
+                    used[j] -= (size_t)n;
+                    until[j] = timer.systemUptime + 30.0;
+                } else if (!n || (errno != EINTR && errno != EAGAIN)) running = NO;
+            }
+            if ((events & (POLLIN | POLLHUP)) && !used[i]) {
+                ssize_t n = read(fd[i], buf[i], sizeof(buf[i]));
+                if (n > 0) {
+                    off[i] = 0;
+                    used[i] = (size_t)n;
+                    until[i] = timer.systemUptime + 30.0;
+                } else if (!n || (errno != EINTR && errno != EAGAIN)) running = NO;
+            } else if (events & POLLHUP) running = NO;
         }
     }
 
@@ -261,7 +292,7 @@ static NSDictionary *MCPRunSyncProcessRequest(NSDictionary *req) {
     if (!launchPath.length) {
         return @{@"ok": @NO, @"exit_code": @(-1), @"error": @"Empty launch path"};
     }
-    if (timeout <= 0) timeout = 15.0;
+    if (!isfinite(timeout) || timeout <= 0) timeout = 15.0;
     if (maxOutputBytes == 0) maxOutputBytes = 512 * 1024;
     if (maxOutputBytes > 16 * 1024 * 1024) maxOutputBytes = 16 * 1024 * 1024;
 
@@ -275,13 +306,28 @@ static NSDictionary *MCPRunSyncProcessRequest(NSDictionary *req) {
         return @{@"ok": @NO, @"exit_code": @(-1), @"error": @"Failed to reserve process pipe descriptors"};
     }
 
+    int flagsRead = fcntl(pipeFDs[0], F_GETFL);
+    if (flagsRead < 0 || fcntl(pipeFDs[0], F_SETFL, flagsRead | O_NONBLOCK) < 0 ||
+        fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pipeFDs[0]);
+        close(pipeFDs[1]);
+        return @{@"ok": @NO, @"exit_code": @(-1), @"error": @"Cannot configure capture pipe"};
+    }
+
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
-    posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDERR_FILENO);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
-    posix_spawn_file_actions_addclose(&actions, pipeFDs[1]);
+    int actionError = posix_spawn_file_actions_init(&actions);
+    BOOL haveActions = actionError == 0;
+    if (!actionError) actionError = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
+    if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDERR_FILENO);
+    if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
+    if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, pipeFDs[1]);
+    if (actionError) {
+        if (haveActions) posix_spawn_file_actions_destroy(&actions);
+        close(pipeFDs[0]); close(pipeFDs[1]);
+        return @{@"ok": @NO, @"exit_code": @(-1), @"error": @"Cannot configure process I/O"};
+    }
 
     NSMutableArray<NSString *> *argvStrings = [NSMutableArray arrayWithObject:launchPath.lastPathComponent ?: launchPath];
     for (id item in arguments) {
@@ -327,17 +373,14 @@ static NSDictionary *MCPRunSyncProcessRequest(NSDictionary *req) {
 
     pid_t pid = 0;
     posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
+    int spawnStatus = posix_spawnattr_init(&attr);
+    BOOL haveAttr = spawnStatus == 0;
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
-    short flags = 0;
-    if (posix_spawnattr_getflags(&attr, &flags) == 0) {
-        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-        posix_spawnattr_setflags(&attr, flags);
-    }
+    if (!spawnStatus) spawnStatus = posix_spawnattr_setflags(&attr, (short)POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
 
-    int spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
-    posix_spawnattr_destroy(&attr);
+    if (!spawnStatus) spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
+    if (haveAttr) posix_spawnattr_destroy(&attr);
     MCPFreeCStringArray(argv, argvStrings.count);
     if (envCount > 0) {
         MCPFreeCStringArray(envp, envCount);
@@ -354,43 +397,49 @@ static NSDictionary *MCPRunSyncProcessRequest(NSDictionary *req) {
         };
     }
 
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSMutableData *captured = [NSMutableData data];
-    __block int localExitCode = -1;
-    __block BOOL truncated = NO;
-    int readFD = pipeFDs[0];
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        char buffer[4096];
-        ssize_t bytesRead = 0;
-        while ((bytesRead = read(readFD, buffer, sizeof(buffer))) > 0) {
-            NSUInteger remaining = maxOutputBytes > captured.length ? (maxOutputBytes - captured.length) : 0;
-            if (remaining > 0) {
-                NSUInteger chunk = (NSUInteger)MIN((NSUInteger)bytesRead, remaining);
-                [captured appendBytes:buffer length:chunk];
-            }
-            if (captured.length >= maxOutputBytes) {
-                truncated = YES;
-            }
-        }
-        close(readFD);
-
-        int status = 0;
-        pid_t w = 0;
-        do { w = waitpid(pid, &status, 0); } while (w < 0 && errno == EINTR);
-        if (w > 0) {
-            if (WIFEXITED(status)) {
-                localExitCode = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                localExitCode = 128 + WTERMSIG(status);
+    NSMutableData *captured = [NSMutableData data];
+    BOOL truncated = NO, eof = NO, failed = NO;
+    NSProcessInfo *clockInfo = [NSProcessInfo processInfo];
+    NSTimeInterval end = clockInfo.systemUptime + MAX(timeout, 0.1);
+    int status = 0;
+    pid_t w = 0;
+    for (;;) {
+        NSTimeInterval left = end - clockInfo.systemUptime;
+        if (left <= 0) break;
+        if (eof) {
+            w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                failed = YES;
+                break;
             }
         }
-        dispatch_semaphore_signal(sem);
-    });
-
-    long waitResult = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(timeout, 0.1) * NSEC_PER_SEC)));
-    if (waitResult != 0) {
-        kill(pid, SIGKILL);
+        struct pollfd p = {.fd = pipeFDs[0], .events = POLLIN};
+        int ms = (int)ceil(MIN(left, eof ? 0.010 : 0.100) * 1000.0);
+        int ready = eof ? poll(NULL, 0, ms) : poll(&p, 1, ms);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (p.revents & POLLNVAL)) { failed = YES; break; }
+        if (!ready || eof) continue;
+        char buf[16384];
+        ssize_t n = read(pipeFDs[0], buf, sizeof(buf));
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n < 0) { failed = YES; break; }
+        if (!n) { eof = YES; continue; }
+        NSUInteger keep = MIN((NSUInteger)n, maxOutputBytes - captured.length);
+        if (keep) [captured appendBytes:buf length:keep];
+        if (keep < (NSUInteger)n) truncated = YES;
+    }
+    close(pipeFDs[0]);
+    if (w != pid) {
+        if (w == 0) {
+            do { w = waitpid(pid, &status, WNOHANG); } while (w < 0 && errno == EINTR);
+            if (w == 0) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            }
+        }
+        if (failed) return @{@"ok": @NO, @"exit_code": @(-1), @"error": @"Capture failed"};
         return @{
             @"ok": @NO,
             @"timed_out": @YES,
@@ -399,6 +448,8 @@ static NSDictionary *MCPRunSyncProcessRequest(NSDictionary *req) {
         };
     }
 
+    int localExitCode = WIFEXITED(status) ? WEXITSTATUS(status)
+        : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
     return @{
         @"ok": @YES,
         @"exit_code": @(localExitCode),
@@ -487,13 +538,13 @@ static NSDictionary *MCPWatchdogArm(NSDictionary *req) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(deadlineSec * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         [gWatchdogLock lock];
-        NSDictionary *stillArmed = gArmedWatchdogs[token];
-        if (stillArmed) {
+        BOOL claimed = gArmedWatchdogs[token] == entry;
+        if (claimed) {
             [gArmedWatchdogs removeObjectForKey:token];
         }
         [gWatchdogLock unlock];
 
-        if (!stillArmed) return;
+        if (!claimed) return;
         if ([action isEqualToString:@"airplane_off"] || [action isEqualToString:@"radio_recover"]) {
             MCPHelperdSetAirplaneModeOff();
         }
@@ -551,8 +602,44 @@ static NSDictionary *MCPWatchdogStatus(void) {
     };
 }
 
-static NSDictionary *MCPSpawnDetachedProcessRequest(NSDictionary *req) {
-    MCPEnsureHelperdStateInit();
+// All callers hold the detached registry monitor.
+static pid_t MCPDetachedWait(pid_t pid, int options) {
+    pid_t w;
+    do { w = waitpid(pid, NULL, options); } while (w < 0 && errno == EINTR);
+    return w;
+}
+
+static void MCPObserveDetached(NSString *tag, pid_t pid) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized (gDetachedPids) {
+            if (gDetachedPids[tag].intValue != pid) return;
+            if (MCPDetachedWait(pid, WNOHANG) == 0) MCPObserveDetached(tag, pid);
+            else [gDetachedPids removeObjectForKey:tag];
+        }
+    });
+}
+
+static BOOL MCPStopRegistered(NSString *tag, useconds_t grace) {
+    pid_t pid = (pid_t)gDetachedPids[tag].intValue;
+    if (pid <= 1) return NO;
+    [gDetachedPids removeObjectForKey:tag];
+    if (MCPDetachedWait(pid, WNOHANG) != 0) return NO;
+    BOOL sent = kill(pid, SIGTERM) == 0;
+    if (sent) usleep(grace);
+    if (MCPDetachedWait(pid, WNOHANG) == 0) {
+        if (kill(pid, SIGKILL) == 0) {
+            sent = YES;
+            (void)MCPDetachedWait(pid, 0);
+        } else {
+            sent = NO;
+            gDetachedPids[tag] = @(pid); // the existing observer still owns it
+        }
+    }
+    return sent;
+}
+
+static NSDictionary *MCPSpawnDetachedLocked(NSDictionary *req) {
     NSString *launchPath = [req[@"launch_path"] isKindOfClass:[NSString class]] ? req[@"launch_path"] : @"";
     NSArray *arguments = [req[@"arguments"] isKindOfClass:[NSArray class]] ? req[@"arguments"] : @[];
     NSDictionary *envOverrides = [req[@"environment"] isKindOfClass:[NSDictionary class]] ? req[@"environment"] : nil;
@@ -563,31 +650,29 @@ static NSDictionary *MCPSpawnDetachedProcessRequest(NSDictionary *req) {
         return @{@"ok": @NO, @"error": @"Empty launch_path"};
     }
 
-    // Stop any previous process registered under the same tag
-    [gWatchdogLock lock];
-    NSNumber *oldPidNum = gDetachedPids[tag];
-    if (oldPidNum) [gDetachedPids removeObjectForKey:tag];
-    [gWatchdogLock unlock];
-    if (oldPidNum && oldPidNum.intValue > 1) {
-        pid_t oldPid = (pid_t)oldPidNum.intValue;
-        kill(oldPid, SIGTERM);
-        usleep(120 * 1000);
-        kill(oldPid, SIGKILL);
-        int st = 0;
-        waitpid(oldPid, &st, WNOHANG);
-    }
+    (void)MCPStopRegistered(tag, 120000);
+    if (gDetachedPids[tag]) return @{@"ok": @NO, @"error": @"Previous child still active"};
 
     int logFD = open(logPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (logFD < 0) logFD = open("/dev/null", O_WRONLY);
-    if (logFD >= 0) MCPKeepFDAboveStdio(&logFD);
+    if (logFD < 0 || !MCPKeepFDAboveStdio(&logFD) || fcntl(logFD, F_SETFD, FD_CLOEXEC) < 0) {
+        if (logFD >= 0) close(logFD);
+        return @{@"ok": @NO, @"error": @"Cannot reserve child log descriptor"};
+    }
 
     posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    int actionError = posix_spawn_file_actions_init(&actions);
+    BOOL haveActions = actionError == 0;
+    if (!actionError) actionError = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (logFD >= 0) {
-        posix_spawn_file_actions_adddup2(&actions, logFD, STDOUT_FILENO);
-        posix_spawn_file_actions_adddup2(&actions, logFD, STDERR_FILENO);
-        posix_spawn_file_actions_addclose(&actions, logFD);
+        if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, logFD, STDOUT_FILENO);
+        if (!actionError) actionError = posix_spawn_file_actions_adddup2(&actions, logFD, STDERR_FILENO);
+        if (!actionError) actionError = posix_spawn_file_actions_addclose(&actions, logFD);
+    }
+    if (actionError) {
+        if (haveActions) posix_spawn_file_actions_destroy(&actions);
+        if (logFD >= 0) close(logFD);
+        return @{@"ok": @NO, @"error": @"Cannot configure detached I/O"};
     }
 
     NSMutableArray<NSString *> *argvStrings = [NSMutableArray arrayWithObject:launchPath.lastPathComponent ?: launchPath];
@@ -618,20 +703,23 @@ static NSDictionary *MCPSpawnDetachedProcessRequest(NSDictionary *req) {
         }];
         envCount = envStrings.count;
         envp = MCPCreateCStringArray(envStrings);
+        if (!envp) {
+            MCPFreeCStringArray(argv, argvStrings.count);
+            close(logFD);
+            posix_spawn_file_actions_destroy(&actions);
+            return @{@"ok": @NO, @"error": @"Environment allocation failed"};
+        }
     }
 
     pid_t pid = 0;
     posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
+    int spawnStatus = posix_spawnattr_init(&attr);
+    BOOL haveAttr = spawnStatus == 0;
 #ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
-    short flags = 0;
-    if (posix_spawnattr_getflags(&attr, &flags) == 0) {
-        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
-        posix_spawnattr_setflags(&attr, flags);
-    }
+    if (!spawnStatus) spawnStatus = posix_spawnattr_setflags(&attr, (short)POSIX_SPAWN_CLOEXEC_DEFAULT);
 #endif
-    int spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
-    posix_spawnattr_destroy(&attr);
+    if (!spawnStatus) spawnStatus = posix_spawn(&pid, launchPath.fileSystemRepresentation, &actions, &attr, argv, envp);
+    if (haveAttr) posix_spawnattr_destroy(&attr);
     MCPFreeCStringArray(argv, argvStrings.count);
     if (envCount > 0 && envp != environ) MCPFreeCStringArray(envp, envCount);
     posix_spawn_file_actions_destroy(&actions);
@@ -644,20 +732,8 @@ static NSDictionary *MCPSpawnDetachedProcessRequest(NSDictionary *req) {
         };
     }
 
-    [gWatchdogLock lock];
     gDetachedPids[tag] = @(pid);
-    [gWatchdogLock unlock];
-
-    // Reap asynchronously when child exits so no zombies accumulate
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        [gWatchdogLock lock];
-        if ([gDetachedPids[tag] intValue] == (int)pid) {
-            [gDetachedPids removeObjectForKey:tag];
-        }
-        [gWatchdogLock unlock];
-    });
+    MCPObserveDetached(tag, pid);
 
     return @{
         @"ok": @YES,
@@ -668,28 +744,24 @@ static NSDictionary *MCPSpawnDetachedProcessRequest(NSDictionary *req) {
     };
 }
 
-static NSDictionary *MCPStopDetachedProcessRequest(NSDictionary *req) {
+static NSDictionary *MCPSpawnDetachedProcessRequest(NSDictionary *req) {
     MCPEnsureHelperdStateInit();
+    @synchronized (gDetachedPids) {
+        return MCPSpawnDetachedLocked(req);
+    }
+}
+
+static NSDictionary *MCPStopDetachedLocked(NSDictionary *req) {
     NSString *tag = [req[@"tag"] isKindOfClass:[NSString class]] ? req[@"tag"] : @"";
     pid_t pid = [req[@"pid"] respondsToSelector:@selector(intValue)] ? (pid_t)[req[@"pid"] intValue] : 0;
 
     if (pid <= 1 && (tag.length == 0 || [tag isEqualToString:@"*"])) {
-        NSDictionary<NSString *, NSNumber *> *allCopy = nil;
-        [gWatchdogLock lock];
-        allCopy = [gDetachedPids copy];
-        [gDetachedPids removeAllObjects];
-        [gWatchdogLock unlock];
         NSUInteger stoppedCount = 0;
-        for (NSString *k in allCopy) {
-            pid_t p = (pid_t)[allCopy[k] intValue];
-            if (p > 1) {
-                if (kill(p, SIGTERM) == 0) stoppedCount++;
-                usleep(80 * 1000);
-                if (kill(p, 0) == 0) kill(p, SIGKILL);
-            }
+        for (NSString *key in gDetachedPids.allKeys) {
+            if (MCPStopRegistered(key, 80000)) ++stoppedCount;
         }
         return @{
-            @"ok": @YES,
+            @"ok": @(gDetachedPids.count == 0),
             @"helperd_op": @"stop_detached",
             @"tag": tag.length ? tag : @"*",
             @"stopped_count": @(stoppedCount),
@@ -697,24 +769,15 @@ static NSDictionary *MCPStopDetachedProcessRequest(NSDictionary *req) {
         };
     }
 
-    [gWatchdogLock lock];
-    if (pid <= 1 && tag.length > 0 && gDetachedPids[tag]) {
-        pid = (pid_t)[gDetachedPids[tag] intValue];
+    NSString *key = tag;
+    if (pid > 1 && (!tag.length || [tag isEqualToString:@"*"])) {
+        key = [gDetachedPids allKeysForObject:@(pid)].firstObject;
     }
-    if (tag.length > 0) [gDetachedPids removeObjectForKey:tag];
-    [gWatchdogLock unlock];
-
-    BOOL stopped = NO;
-    if (pid > 1) {
-        if (kill(pid, SIGTERM) == 0) stopped = YES;
-        usleep(120 * 1000);
-        if (kill(pid, 0) == 0) {
-            kill(pid, SIGKILL);
-            stopped = YES;
-        }
-    }
+    pid_t known = key ? (pid_t)gDetachedPids[key].intValue : 0;
+    if (pid <= 1) pid = known;
+    BOOL stopped = known > 1 && pid == known && MCPStopRegistered(key, 120000);
     return @{
-        @"ok": @YES,
+        @"ok": @(!key || gDetachedPids[key] == nil),
         @"helperd_op": @"stop_detached",
         @"tag": tag,
         @"pid": @(pid),
@@ -722,10 +785,23 @@ static NSDictionary *MCPStopDetachedProcessRequest(NSDictionary *req) {
     };
 }
 
+static NSDictionary *MCPStopDetachedProcessRequest(NSDictionary *req) {
+    MCPEnsureHelperdStateInit();
+    @synchronized (gDetachedPids) {
+        return MCPStopDetachedLocked(req);
+    }
+}
+
 static void MCPHandleClientConnection(int clientFD) {
     @autoreleasepool {
         int yes = 1;
-        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+        struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
+        if (setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0 ||
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+            close(clientFD);
+            return;
+        }
 
         uint32_t netHeader = 0;
         if (!MCPReadExact(clientFD, &netHeader, sizeof(netHeader))) {
@@ -933,17 +1009,28 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
-        NSMutableArray *activeSources = [NSMutableArray array];
+        static NSMutableArray *activeSources;
+        activeSources = [NSMutableArray array];
         dispatch_queue_t acceptQueue = dispatch_queue_create("com.witchan.mcp-helperd.accept", DISPATCH_QUEUE_CONCURRENT);
         void (^registerListener)(int) = ^(int listenFD) {
             if (listenFD < 0) return;
+            int flags = fcntl(listenFD, F_GETFL);
+            if (flags < 0 || fcntl(listenFD, F_SETFL, flags | O_NONBLOCK) < 0) {
+                close(listenFD);
+                return;
+            }
             dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)listenFD, 0, acceptQueue);
-            if (!src) return;
+            if (!src) { close(listenFD); return; }
             [activeSources addObject:src];
             dispatch_source_set_event_handler(src, ^{
                 int clientFD = accept(listenFD, NULL, NULL);
                 if (clientFD >= 0) {
-                    fcntl(clientFD, F_SETFD, FD_CLOEXEC);
+                    int clientFlags = fcntl(clientFD, F_GETFL);
+                    if (clientFlags < 0 || fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK) < 0 ||
+                        fcntl(clientFD, F_SETFD, FD_CLOEXEC) < 0) {
+                        close(clientFD);
+                        return;
+                    }
                     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                         MCPHandleClientConnection(clientFD);
                     });
@@ -955,6 +1042,7 @@ int main(int argc, char *argv[]) {
         registerListener(unixFD);
         registerListener(tcpFD);
 
+        if (activeSources.count == 0) return 1;
         dispatch_main();
     }
     return 0;

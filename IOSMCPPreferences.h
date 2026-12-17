@@ -2,6 +2,7 @@
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <errno.h>
 #import <sys/stat.h>
 #import <os/lock.h>
 
@@ -61,6 +62,13 @@ static inline NSDictionary *IOSMCPCachedPreferencesDict(void) {
             os_unfair_lock_unlock(&sLock);
             return ret;
         }
+    } else if (errno == ENOENT) {
+        os_unfair_lock_lock(&sLock);
+        sCachedDict = nil;
+        sLastMtimeSec = 0;
+        sLastMtimeNsec = 0;
+        os_unfair_lock_unlock(&sLock);
+        return @{};
     }
 
     os_unfair_lock_lock(&sLock);
@@ -273,13 +281,17 @@ static inline NSDictionary<NSString *, id> *IOSMCPNetworkInterfacesSummary(void)
             if (family != AF_INET && family != AF_INET6) continue;
 
             NSString *ifName = [NSString stringWithUTF8String:interface->ifa_name];
+            if (!ifName.length) continue;
             char addrBuf[INET6_ADDRSTRLEN] = {0};
             if (family == AF_INET) {
                 const struct sockaddr_in *sin = (const struct sockaddr_in *)interface->ifa_addr;
+                uint32_t addressBits = ntohl(sin->sin_addr.s_addr);
+                if (addressBits == 0 || (addressBits >> 24) == 127U || (addressBits >> 28) >= 14U) continue;
                 if (!inet_ntop(AF_INET, &sin->sin_addr, addrBuf, sizeof(addrBuf))) continue;
             } else {
                 const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)interface->ifa_addr;
                 if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) continue;
+                if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) || IN6_IS_ADDR_MULTICAST(&sin6->sin6_addr)) continue;
                 if (!inet_ntop(AF_INET6, &sin6->sin6_addr, addrBuf, sizeof(addrBuf))) continue;
             }
 
@@ -299,12 +311,15 @@ static inline NSDictionary<NSString *, id> *IOSMCPNetworkInterfacesSummary(void)
             } else if ([ifName hasPrefix:@"pdp_ip"]) {
                 [cellularInterfaces addObject:ifEntry];
                 // Prefer pdp_ip0 as the primary internet PDP interface when present
-                BOOL preferThisIf = (!cellularIfName || [ifName isEqualToString:@"pdp_ip0"]);
-                if (preferThisIf) {
+                if (!cellularIfName || ([ifName isEqualToString:@"pdp_ip0"] && ![ifName isEqualToString:cellularIfName])) {
                     cellularIfName = ifName;
+                    cellularIPv4 = nil;
+                    cellularIPv6 = nil;
                 }
-                if (family == AF_INET && (!cellularIPv4 || [ifName isEqualToString:@"pdp_ip0"])) cellularIPv4 = address;
-                else if (family == AF_INET6 && (!cellularIPv6 || [ifName isEqualToString:@"pdp_ip0"])) cellularIPv6 = address;
+                if ([ifName isEqualToString:cellularIfName]) {
+                    if (family == AF_INET && !cellularIPv4) cellularIPv4 = address;
+                    if (family == AF_INET6 && !cellularIPv6) cellularIPv6 = address;
+                }
             } else if ([ifName hasPrefix:@"utun"] || [ifName hasPrefix:@"ppp"]) {
                 if (family == AF_INET && !vpnTailscaleIPv4) vpnTailscaleIPv4 = address;
                 else if (family == AF_INET6 && !vpnTailscaleIPv6) vpnTailscaleIPv6 = address;
@@ -349,8 +364,7 @@ static inline NSDictionary<NSString *, id> *IOSMCPNetworkInterfacesSummary(void)
     };
 }
 
-static inline NSString *IOSMCPCurrentLANIPAddress(void) {
-    NSDictionary *summary = IOSMCPNetworkInterfacesSummary();
+static inline NSString *IOSMCPAddressFromSummary(NSDictionary *summary) {
     NSString *wifi = summary[@"wifi_ipv4"];
     if (wifi.length > 0 && !IOSMCPPreferCellularWan()) return wifi;
     NSString *vpn = summary[@"vpn_tailscale_ipv4"];
@@ -360,9 +374,15 @@ static inline NSString *IOSMCPCurrentLANIPAddress(void) {
     NSString *cell6 = summary[@"cellular_ipv6"];
     if (cell6.length > 0) return [NSString stringWithFormat:@"[%@]", cell6];
     if (wifi.length > 0) return wifi;
+    NSString *wifi6 = summary[@"wifi_ipv6"];
+    if (wifi6.length) return [NSString stringWithFormat:@"[%@]", wifi6];
     NSString *usb = summary[@"usb_ipv4"];
     if (usb.length > 0) return usb;
     return @"127.0.0.1";
+}
+
+static inline NSString *IOSMCPCurrentLANIPAddress(void) {
+    return IOSMCPAddressFromSummary(IOSMCPNetworkInterfacesSummary());
 }
 
 static inline NSString *IOSMCPServiceURLString(void) {

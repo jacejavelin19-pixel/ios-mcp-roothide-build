@@ -4,6 +4,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <math.h>
+#import <stdatomic.h>
+#import <unistd.h>
+#import <stdbool.h>
 #import "MCPLogger.h"
 
 #define HID_LOG(fmt, ...) do { \
@@ -21,23 +24,26 @@ static double _deviceScreenHeight = 0;
 // Dispatching began/moved/ended back-to-back can be coalesced before the control processes it.
 static const useconds_t kIOSMCPTapPhaseDelayUs = 50 * 1000;
 
-#define MAX_FINGER_INDEX 20
-#define TOUCH_EVENT_NOT_VALID 0
-#define TOUCH_EVENT_VALID 1
-#define TOUCH_EVENT_VALID_AT_NEXT_APPEND 2
-#define TOUCH_EVENT_VALID_INDEX 0
-#define TOUCH_EVENT_TYPE_INDEX 1
-#define TOUCH_EVENT_X_INDEX 2
-#define TOUCH_EVENT_Y_INDEX 3
 
-static int _eventsToAppend[MAX_FINGER_INDEX][4];
+static atomic_bool MCPGeometryReady = false;
+static void MCPEnsureGeometry(void) {
+    if (atomic_load(&MCPGeometryReady)) return;
+    dispatch_block_t load = ^{
+        if (atomic_load(&MCPGeometryReady)) return;
+        UIScreen *screen = [UIScreen mainScreen];
+        CGSize size = screen.fixedCoordinateSpace.bounds.size;
+        _deviceScreenWidth = size.width;
+        _deviceScreenHeight = size.height;
+        atomic_store(&MCPGeometryReady, true);
+        HID_LOG(@"Screen: %.0fx%.0f @%.0fx", size.width, size.height, screen.scale);
+    };
+    if ([NSThread isMainThread]) load();
+    else dispatch_sync(dispatch_get_main_queue(), load);
+}
 
 @implementation IOSMCPHIDManager {
     IOHIDEventSystemClientRef _hidClient;
     dispatch_queue_t _hidQueue;
-    CGFloat _screenScale;
-    CGFloat _screenWidth;
-    CGFloat _screenHeight;
 }
 
 + (instancetype)sharedInstance {
@@ -46,6 +52,7 @@ static int _eventsToAppend[MAX_FINGER_INDEX][4];
     dispatch_once(&onceToken, ^{
         instance = [[IOSMCPHIDManager alloc] init];
     });
+    MCPEnsureGeometry();
     return instance;
 }
 
@@ -57,29 +64,12 @@ static int _eventsToAppend[MAX_FINGER_INDEX][4];
         if (!_hidClient) {
             HID_LOG(@"ERROR: Failed to create IOHIDEventSystemClient");
         }
-
-        dispatch_block_t initBlock = ^{
-            UIScreen *screen = [UIScreen mainScreen];
-            self->_screenScale = screen.scale;
-            // Digitizer coordinates follow the fixed screen, not the interface orientation at
-            // the time this lazy singleton happens to be initialized (which may be landscape).
-            self->_screenWidth = screen.fixedCoordinateSpace.bounds.size.width;
-            self->_screenHeight = screen.fixedCoordinateSpace.bounds.size.height;
-            _deviceScreenWidth = self->_screenWidth;
-            _deviceScreenHeight = self->_screenHeight;
-            memset(_eventsToAppend, 0, sizeof(_eventsToAppend));
-            HID_LOG(@"Screen: %.0fx%.0f @%.0fx", self->_screenWidth, self->_screenHeight, self->_screenScale);
-
-            HID_LOG(@"Using fixed sender ID: %llu", _touchSenderID);
-        };
-
-        if ([NSThread isMainThread]) {
-            initBlock();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), initBlock);
-        }
     }
     return self;
+}
+
+- (void)dealloc {
+    if (_hidClient) CFRelease(_hidClient);
 }
 
 #pragma mark - Button Simulation
@@ -137,10 +127,10 @@ static int _eventsToAppend[MAX_FINGER_INDEX][4];
         return NO;
     }
 
-    IOHIDEventSetIntegerValue(event, 4, 1); // flags
-    BOOL ok = [self postHIDEvent:event error:error];
-    CFRelease(event);
-    return ok;
+    @try {
+        IOHIDEventSetIntegerValue(event, 4, 1);
+        return [self postHIDEvent:event error:error];
+    } @finally { CFRelease(event); }
 }
 
 - (BOOL)postHIDEvent:(IOHIDEventRef)event error:(NSString **)error {
@@ -172,7 +162,7 @@ static double normalizedTouchY(CGFloat y) {
     return y / height;
 }
 
-static IOHIDEventRef createChildTouchEvent(TouchPhase phase, int index, CGPoint point) {
+static IOHIDEventRef createChildTouchEvent(TouchPhase phase, uint32_t index, CGPoint point) {
     uint32_t eventMask = 0;
     BOOL range = YES;
     BOOL touch = YES;
@@ -212,20 +202,18 @@ static IOHIDEventRef createChildTouchEvent(TouchPhase phase, int index, CGPoint 
     );
     if (!child) return NULL;
 
-    IOHIDEventSetFloatValue(child, 0xb0014, 0.038f + ((float)(arc4random_uniform(140)) / 10000.0f));
-    IOHIDEventSetFloatValue(child, 0xb0015, 0.036f + ((float)(arc4random_uniform(140)) / 10000.0f));
-    return child;
-}
-
-static void appendChildTouchEvent(IOHIDEventRef parent, TouchPhase phase, int index, CGPoint point) {
-    IOHIDEventRef child = createChildTouchEvent(phase, index, point);
-    if (child) {
-        IOHIDEventAppendEvent(parent, child, 0);
+    @try {
+        IOHIDEventSetFloatValue(child, 0xb0014, 0.038f + ((float)(arc4random_uniform(140)) / 10000.0f));
+        IOHIDEventSetFloatValue(child, 0xb0015, 0.036f + ((float)(arc4random_uniform(140)) / 10000.0f));
+        return child;
+    } @catch (NSException *exception) {
         CFRelease(child);
+        @throw exception;
     }
 }
 
 - (BOOL)performTouchAtPoint:(CGPoint)point phase:(TouchPhase)phase error:(NSString **)error {
+    MCPEnsureGeometry();
     IOHIDEventRef parent = IOHIDEventCreateDigitizerEvent(
         kCFAllocatorDefault,
         mach_absolute_time(),
@@ -249,41 +237,21 @@ static void appendChildTouchEvent(IOHIDEventRef parent, TouchPhase phase, int in
         return NO;
     }
 
-    IOHIDEventSetIntegerValue(parent, 0xb0019, 1);
-    IOHIDEventSetIntegerValue(parent, 0x4, 1);
-
-    const int fingerIndex = 1;
-    appendChildTouchEvent(parent, phase, fingerIndex, point);
-
-    switch (phase) {
-        case TouchPhaseMoved:
-        case TouchPhaseBegan:
-            _eventsToAppend[fingerIndex][TOUCH_EVENT_VALID_INDEX] = TOUCH_EVENT_VALID_AT_NEXT_APPEND;
-            _eventsToAppend[fingerIndex][TOUCH_EVENT_TYPE_INDEX] = (int)phase;
-            _eventsToAppend[fingerIndex][TOUCH_EVENT_X_INDEX] = (int)point.x;
-            _eventsToAppend[fingerIndex][TOUCH_EVENT_Y_INDEX] = (int)point.y;
-            break;
-        case TouchPhaseEnded:
-            _eventsToAppend[fingerIndex][TOUCH_EVENT_VALID_INDEX] = TOUCH_EVENT_NOT_VALID;
-            break;
-    }
-
-    for (int i = 0; i < MAX_FINGER_INDEX; i++) {
-        if (_eventsToAppend[i][TOUCH_EVENT_VALID_INDEX] == TOUCH_EVENT_VALID) {
-            CGPoint savedPoint = CGPointMake(_eventsToAppend[i][TOUCH_EVENT_X_INDEX], _eventsToAppend[i][TOUCH_EVENT_Y_INDEX]);
-            appendChildTouchEvent(parent, (TouchPhase)_eventsToAppend[i][TOUCH_EVENT_TYPE_INDEX], i, savedPoint);
-        } else if (_eventsToAppend[i][TOUCH_EVENT_VALID_INDEX] == TOUCH_EVENT_VALID_AT_NEXT_APPEND) {
-            _eventsToAppend[i][TOUCH_EVENT_VALID_INDEX] = TOUCH_EVENT_VALID;
+    @try {
+        IOHIDEventSetIntegerValue(parent, 0xb0019, 1);
+        IOHIDEventSetIntegerValue(parent, 0x4, 1);
+        IOHIDEventRef child = createChildTouchEvent(phase, 1U, point);
+        if (!child) {
+            if (error) *error = @"Failed to create finger HID event";
+            return NO;
         }
-    }
-
-    IOHIDEventSetIntegerValue(parent, 0xb0007, 0x23);
-    IOHIDEventSetIntegerValue(parent, 0xb0008, 0x1);
-    IOHIDEventSetIntegerValue(parent, 0xb0009, 0x1);
-
-    BOOL ok = [self postHIDEvent:parent error:error];
-    CFRelease(parent);
-    return ok;
+        @try { IOHIDEventAppendEvent(parent, child, 0); }
+        @finally { CFRelease(child); }
+        IOHIDEventSetIntegerValue(parent, 0xb0007, 0x23);
+        IOHIDEventSetIntegerValue(parent, 0xb0008, 0x1);
+        IOHIDEventSetIntegerValue(parent, 0xb0009, 0x1);
+        return [self postHIDEvent:parent error:error];
+    } @finally { CFRelease(parent); }
 }
 
 - (void)sendTouchAtPoint:(CGPoint)point phase:(TouchPhase)phase {
@@ -427,6 +395,7 @@ static void appendChildTouchEvent(IOHIDEventRef parent, TouchPhase phase, int in
            moveDuration:(NSTimeInterval)moveMs
                   steps:(NSInteger)steps
              completion:(void (^)(BOOL, NSString *))completion {
+    points = [points copy];
     dispatch_async(_hidQueue, ^{
         @try {
             if (points.count < 2) {
@@ -466,7 +435,7 @@ static void appendChildTouchEvent(IOHIDEventRef parent, TouchPhase phase, int in
                 }
             }
 
-            useconds_t moveStepDelay = (useconds_t)((move * 1000.0) / totalSteps);
+            useconds_t moveStepDelay = (useconds_t)((move * 1000.0) / (double)totalSteps);
             NSMutableArray<NSNumber *> *segmentWeights = [NSMutableArray arrayWithCapacity:segmentCount];
             CGFloat remainingWeight = 0;
             for (NSUInteger i = 0; i < segmentCount; i++) {
@@ -505,12 +474,10 @@ static void appendChildTouchEvent(IOHIDEventRef parent, TouchPhase phase, int in
                         segmentStart.x + (segmentEnd.x - segmentStart.x) * t,
                         segmentStart.y + (segmentEnd.y - segmentStart.y) * t
                     );
+                    usleep(moveStepDelay);
                     if (![self performTouchAtPoint:current phase:TouchPhaseMoved error:&error]) {
                         if (completion) completion(NO, error);
                         return;
-                    }
-                    if (remainingSteps > 1) {
-                        usleep(moveStepDelay);
                     }
                     remainingSteps--;
                 }

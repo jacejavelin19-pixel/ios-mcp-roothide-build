@@ -28,7 +28,9 @@ static id MCPPlistValueToJSONSafe(id value) {
     if ([value isKindOfClass:[NSArray class]]) {
         NSMutableArray *arr = [NSMutableArray arrayWithCapacity:[(NSArray *)value count]];
         for (id item in (NSArray *)value) {
-            [arr addObject:MCPPlistValueToJSONSafe(item)];
+            id converted = MCPPlistValueToJSONSafe(item);
+            if (!converted) return nil;
+            [arr addObject:converted];
         }
         return arr;
     }
@@ -56,6 +58,11 @@ static id MCPJSONValueToPlistValue(id value, NSString **error) {
     }
     if ([value isKindOfClass:[NSDictionary class]]) {
         NSDictionary *dict = (NSDictionary *)value;
+        if (([dict[@"_plist_type"] isEqual:@"data"] && ![dict[@"base64"] isKindOfClass:NSString.class]) ||
+            ([dict[@"_plist_type"] isEqual:@"date"] && ![dict[@"iso8601"] isKindOfClass:NSString.class])) {
+            if (error) *error = @"Missing or invalid typed plist value";
+            return nil;
+        }
         if ([dict[@"_plist_type"] isEqual:@"data"] && [dict[@"base64"] isKindOfClass:[NSString class]]) {
             NSData *decoded = [[NSData alloc] initWithBase64EncodedString:dict[@"base64"] options:0];
             if (!decoded) {
@@ -101,14 +108,15 @@ static id MCPJSONValueToPlistValue(id value, NSString **error) {
 
 static BOOL MCPParseArrayIndex(NSString *segment, NSUInteger *outIndex) {
     if (!segment.length) return NO;
-    const char *s = segment.UTF8String;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return NO;
+    NSUInteger parsed = 0;
+    for (NSUInteger i = 0; i < segment.length; ++i) {
+        unichar c = [segment characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+        NSUInteger digit = (NSUInteger)(c - '0');
+        if (parsed > (NSUIntegerMax - digit) / 10U) return NO;
+        parsed = parsed * 10U + digit;
     }
-    char *end = NULL;
-    unsigned long long parsed = strtoull(s, &end, 10);
-    if (!end || *end != '\0' || parsed > NSUIntegerMax) return NO;
-    if (outIndex) *outIndex = (NSUInteger)parsed;
+    if (outIndex) *outIndex = parsed;
     return YES;
 }
 
@@ -125,6 +133,10 @@ static BOOL MCPParseArrayIndex(NSString *segment, NSUInteger *outIndex) {
     if (error) *error = nil;
     if (![path isKindOfClass:[NSString class]] || ![path hasPrefix:@"/"]) {
         if (error) *error = @"path must be absolute";
+        return nil;
+    }
+    if (keypath && ![keypath isKindOfClass:NSString.class]) {
+        if (error) *error = @"keypath must be a string";
         return nil;
     }
     BOOL readFullRoot = (!write && (!keypath.length || [keypath isEqualToString:@"."] || [keypath isEqualToString:@"/"]));
@@ -270,22 +282,28 @@ static BOOL MCPParseArrayIndex(NSString *segment, NSUInteger *outIndex) {
             chmod(cacheDir.UTF8String, 0777);
             NSString *tmpPath = [cacheDir stringByAppendingPathComponent:
                                  [NSString stringWithFormat:@"mcp-plist-%@.plist", [NSUUID UUID].UUIDString]];
-            if (![output writeToFile:tmpPath options:NSDataWritingAtomic error:nil]) {
+            BOOL staged = [output writeToFile:tmpPath options:NSDataWritingAtomic error:NULL];
+            if (!staged) {
                 tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
                            [NSString stringWithFormat:@"mcp-plist-%@.plist", [NSUUID UUID].UUIDString]];
+                staged = [output writeToFile:tmpPath options:NSDataWritingAtomic error:NULL];
             }
-            if ([output writeToFile:tmpPath options:NSDataWritingAtomic error:nil]) {
+            if (staged) {
                 NSString *outStr = nil;
                 NSString *rootErr = nil;
                 int exitCode = -1;
-                BOOL ok = MCPRunRootProcess(@"/usr/libexec/ios-mcp/mcp-appmod",
+                BOOL ok = NO;
+                @try {
+                    ok = MCPRunRootProcess(@"/usr/libexec/ios-mcp/mcp-appmod",
                                             @[@"write-plist", resolvedPath, tmpPath],
                                             15.0,
                                             64 * 1024,
                                             &outStr,
                                             &exitCode,
                                             &rootErr);
-                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+                } @finally {
+                    [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:NULL];
+                }
                 if (ok && exitCode == 0) {
                     wroteDirect = YES;
                 } else if (outStr.length > 0) {
@@ -370,7 +388,9 @@ static BOOL MCPParseArrayIndex(NSString *segment, NSUInteger *outIndex) {
         }
         return nil;
     }
-    return [self performAtPath:path keypath:keypath value:value write:YES error:error];
+    @synchronized ([PlistPatchManager class]) {
+        return [self performAtPath:path keypath:keypath value:value write:YES error:error];
+    }
 }
 
 @end

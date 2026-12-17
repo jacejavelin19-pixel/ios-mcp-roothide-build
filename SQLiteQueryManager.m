@@ -75,15 +75,14 @@
     sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, NULL);
 #endif
 
+    sqlite3_stmt *stmt = NULL;
     @try {
-        sqlite3_stmt *stmt = NULL;
         rc = sqlite3_prepare_v2(db, effectiveSQL.UTF8String, -1, &stmt, NULL);
         if (rc != SQLITE_OK || !stmt) {
             if (error) *error = [NSString stringWithFormat:@"SQLite prepare error: %s", sqlite3_errmsg(db)];
             return nil;
         }
         if (!sqlite3_stmt_readonly(stmt)) {
-            sqlite3_finalize(stmt);
             if (error) *error = @"query_sqlite only permits read-only SELECT / PRAGMA statements";
             return nil;
         }
@@ -97,6 +96,7 @@
 
         NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
         BOOL truncatedRows = NO;
+        NSUInteger remainingPayload = 8U * 1024U * 1024U;
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             if (rows.count >= limit) {
                 truncatedRows = YES;
@@ -115,6 +115,8 @@
                 } else if (t == SQLITE_TEXT) {
                     const unsigned char *txt = sqlite3_column_text(stmt, c);
                     int len = sqlite3_column_bytes(stmt, c);
+                    if (len < 0 || (NSUInteger)len > remainingPayload) { truncatedRows = YES; break; }
+                    remainingPayload -= (NSUInteger)len;
                     NSString *str = (txt && len >= 0)
                         ? [[NSString alloc] initWithBytes:txt length:(NSUInteger)len encoding:NSUTF8StringEncoding]
                         : @"";
@@ -122,6 +124,9 @@
                 } else if (t == SQLITE_BLOB) {
                     const void *blob = sqlite3_column_blob(stmt, c);
                     int len = sqlite3_column_bytes(stmt, c);
+                    NSUInteger preview = len > 0 ? (NSUInteger)MIN(len, 4096) : 0;
+                    if (preview > remainingPayload) { truncatedRows = YES; break; }
+                    remainingPayload -= preview;
                     NSData *bData = (blob && len > 0) ? [NSData dataWithBytes:blob length:(NSUInteger)MIN(len, 4096)] : [NSData data];
                     row[key] = @{
                         @"_sqlite_type": @"blob",
@@ -131,9 +136,9 @@
                     };
                 }
             }
+            if (truncatedRows) break;
             [rows addObject:row];
         }
-        sqlite3_finalize(stmt);
 
         if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
             if (error) *error = [NSString stringWithFormat:@"SQLite execution error: %s", sqlite3_errmsg(db)];
@@ -150,6 +155,7 @@
             @"rows": rows
         };
     } @finally {
+        if (stmt) sqlite3_finalize(stmt);
         sqlite3_close(db);
         if (tempCopy) [[NSFileManager defaultManager] removeItemAtPath:tempCopy error:nil];
     }
