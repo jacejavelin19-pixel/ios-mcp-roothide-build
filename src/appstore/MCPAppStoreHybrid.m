@@ -4,11 +4,13 @@
 #import "AccessibilityManager.h"
 #import "OCRManager.h"
 #import "HIDManager.h"
+#import "ScreenManager.h"
 #import "MCPProcessUtil.h"
 #import "MCPLogger.h"
 #import "../vision/MCPAlertWatcher.h"
 #import "../ipc/MCPHelperPoolClient.h"
 #include <math.h>
+#include <stdatomic.h>
 #import <sys/stat.h>
 
 #define MCP_HYBRID_HELPER_PATH       @"/usr/libexec/ios-mcp/mcp-appstore"
@@ -600,12 +602,85 @@ static BOOL MCPHybridExtractTapPoint(NSDictionary *item, CGPoint *outPt) {
         nativeArgs[@"stall_timeout_sec"] = @(stallTimeoutSec);
         nativeArgs[@"timeout"] = @(totalTimeoutSec);
 
+        BOOL autoConfirm = (args[@"auto_confirm"] == nil) ? YES : [args[@"auto_confirm"] boolValue];
+        NSMutableData *stopBox = [NSMutableData dataWithLength:sizeof(atomic_int)];
+        atomic_int *stopFlag = (atomic_int *)stopBox.mutableBytes;
+        atomic_init(stopFlag, 0);
+        if (autoConfirm) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                atomic_int *flag = (atomic_int *)stopBox.mutableBytes;
+                NSTimeInterval endAt = NSProcessInfo.processInfo.systemUptime + 24.0;
+                int tapsDone = 0;
+                // Give StoreKit sheet ~2.0s to animate in after SKUIItemStateCenter fires.
+                for (int w = 0; w < 10 && !atomic_load(flag); w++) {
+                    [NSThread sleepForTimeInterval:0.2];
+                }
+                while (!atomic_load(flag) && tapsDone < 2 && NSProcessInfo.processInfo.systemUptime < endAt) {
+                    @autoreleasepool {
+                        NSDictionary *scr = [[ScreenManager sharedInstance] screenInfo];
+                        double screenH = [scr[@"height"] respondsToSelector:@selector(doubleValue)] ? [scr[@"height"] doubleValue] : 667.0;
+                        if (screenH < 320.0) screenH = 667.0;
+
+                        NSDictionary *ocr = [[OCRManager sharedInstance] recognizeTextWithLanguages:@[@"en-US"]
+                                                                                      minConfidence:0.40
+                                                                                             region:nil
+                                                                                               fast:YES
+                                                                                             engine:@"vision"
+                                                                                              error:nil];
+                        NSArray *items = [ocr[@"texts"] isKindOfClass:[NSArray class]] ? ocr[@"texts"] : @[];
+                        NSDictionary *installBtn = nil;
+                        BOOL hasSheetContext = NO;
+                        for (NSDictionary *item in items) {
+                            if (![item isKindOfClass:[NSDictionary class]]) continue;
+                            NSString *txt = [[item[@"text"] isKindOfClass:[NSString class]] ? item[@"text"] : @""
+                                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+                            if (!txt.length) continue;
+                            if ([txt isEqualToString:@"app store"] || [txt isEqualToString:@"account"] ||
+                                [txt isEqualToString:@"free"] || [txt isEqualToString:@"price"] ||
+                                [txt isEqualToString:@"cancel"] || [txt containsString:@"in-app purchase"]) {
+                                hasSheetContext = YES;
+                            }
+                            if ([txt isEqualToString:@"install"] || [txt isEqualToString:@"confirm"]) {
+                                CGPoint candidate = CGPointZero;
+                                if (MCPHybridExtractTapPoint(item, &candidate) && candidate.y >= screenH * 0.62) {
+                                    installBtn = item;
+                                }
+                            }
+                        }
+                        if (installBtn && hasSheetContext && !atomic_load(flag)) {
+                            CGPoint pt = CGPointZero;
+                            if (MCPHybridExtractTapPoint(installBtn, &pt)) {
+                                dispatch_semaphore_t tSem = dispatch_semaphore_create(0);
+                                [[IOSMCPHIDManager sharedInstance] tapAtPoint:pt completion:^(__unused BOOL ok, __unused NSString *e) {
+                                    dispatch_semaphore_signal(tSem);
+                                }];
+                                dispatch_semaphore_wait(tSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
+                                tapsDone++;
+                                for (int w = 0; w < 12 && !atomic_load(flag); w++) {
+                                    [NSThread sleepForTimeInterval:0.25];
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    for (int w = 0; w < 5 && !atomic_load(flag); w++) {
+                        [NSThread sleepForTimeInterval:0.25];
+                    }
+                }
+            });
+        }
+
         NSString *nativeErr = nil;
-        NSDictionary *nativeRes = [self runHelperOp:(isDowngrade ? @"downgrade" : @"install")
-                                               args:nativeArgs
-                                            timeout:(totalTimeoutSec + 20.0)
-                                        requireRoot:YES
-                                              error:&nativeErr];
+        NSDictionary *nativeRes = nil;
+        @try {
+            nativeRes = [self runHelperOp:(isDowngrade ? @"downgrade" : @"install")
+                                     args:nativeArgs
+                                  timeout:(totalTimeoutSec + 20.0)
+                              requireRoot:YES
+                                    error:&nativeErr];
+        } @finally {
+            atomic_store(stopFlag, 1);
+        }
         if (nativeRes && [nativeRes[@"cleared_ix_placeholders"] isKindOfClass:[NSArray class]]) {
             [placeholdersCleared addObjectsFromArray:nativeRes[@"cleared_ix_placeholders"]];
         }
