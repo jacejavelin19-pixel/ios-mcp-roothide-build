@@ -143,10 +143,12 @@ EOF
         chmod 0644 "/Library/LaunchDaemons/com.witchan.ios-mcp.helperd.plist" 2>/dev/null || true
     fi
 
-    # Register with launchd in launchd's own (system) namespace. Boot out any
-    # stale loaded job FIRST so launchd drops the old ProgramArguments[0] path
-    # instead of failing bootstrap with EALREADY. Always wait in a detached
-    # subshell for the parent dpkg process ($PPID) to finish before restarting.
+    # Register/restart mcp-helperd atomically in launchd's system namespace.
+    # Never run `launchctl bootout` from inside a descendant of mcp-helperd
+    # (e.g. during self_update/tweak_deploy), because bootout SIGKILLs the
+    # entire job process group — including this subshell — before bootstrap can
+    # execute. Using `bootstrap` (idempotent when already loaded) followed by
+    # atomic `kickstart -kp` hands the restart directly to launchd in one RPC.
     _dpkg_pid="$PPID"
     ( _w=0
       while [ "$_w" -lt 30 ] && [ -n "$_dpkg_pid" ] && kill -0 "$_dpkg_pid" 2>/dev/null; do
@@ -154,12 +156,8 @@ EOF
           _w=$((_w + 1))
       done
       if command -v launchctl >/dev/null 2>&1; then
-          timeout 8 launchctl bootout system/com.witchan.ios-mcp.helperd >/dev/null 2>&1 || true
-          timeout 8 launchctl bootout system "$plist" >/dev/null 2>&1 || true
-          sleep 1
-          if ! timeout 8 launchctl bootstrap system "$plist" >/dev/null 2>&1; then
-              "$helper_abs" --daemon </dev/null >/dev/null 2>&1 || true
-          fi
+          timeout 8 launchctl bootstrap system "$plist" >/dev/null 2>&1 || true
+          timeout 8 launchctl kickstart -kp system/com.witchan.ios-mcp.helperd >/dev/null 2>&1 || true
       else
           "$helper_abs" --daemon </dev/null >/dev/null 2>&1 || true
       fi
