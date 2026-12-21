@@ -31,6 +31,15 @@
 #import "MCPOCRRequestContext.h"
 #import "MCPLogger.h"
 #import "IOSMCPPreferences.h"
+#import "src/server/MCPHTTPConnection.h"
+#import "src/server/MCPEventBus.h"
+#import "src/server/MCPToolRegistry.h"
+#import "src/appstore/MCPAppStoreHybrid.h"
+#import "src/vision/MCPAlertWatcher.h"
+#import "src/vision/MCPObserveEngine.h"
+#import "src/vision/MCPActionEngine.h"
+#import "src/state/MCPNotificationWatcher.h"
+#import "src/state/MCPAppSnapshot.h"
 #import <UIKit/UIKit.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -57,8 +66,8 @@
 #define MCP_PROTOCOL_VERSION_LATEST @"2025-11-25"
 #define MCP_PROTOCOL_VERSION_LEGACY @"2025-03-26"
 #define MCP_SERVER_NAME             @"ios-mcp"
-#define MCP_SERVER_VERSION          @"2.2.4"
-static NSString *const kMCPServerVersion = @"2.2.4";
+#define MCP_SERVER_VERSION          @"3.0.0"
+static NSString *const kMCPServerVersion = @"3.0.0";
 #define HTTP_BUF_SIZE        (1024 * 1024)
 #define MCP_MAX_CHUNK_LINE   (8 * 1024)
 #define MCP_UPLOAD_DIR       @"/var/mobile/Library/Caches/ios-mcp-uploads"
@@ -879,7 +888,18 @@ static NSArray<NSString *> *MCPLockGuardAllowedTools(void) {
             @"human_pause",
             @"background_immortality_governor",
             @"appgroup_icloud_account_inspector",
-            @"wan_cellular_controller"
+            @"wan_cellular_controller",
+            @"observe_screen",
+            @"wait_for_condition",
+            @"handle_system_alert",
+            @"auto_dismiss_popups",
+            @"watch_notifications",
+            @"get_notifications",
+            @"wait_for_otp",
+            @"app_snapshot",
+            @"appstore_auth",
+            @"appstore_status",
+            @"appstore_cancel_downloads"
         ];
     });
     return tools;
@@ -1060,7 +1080,11 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 - (void)acceptClientsLockedFromSocket:(int)socket generation:(uint64_t)generation;
 - (void)backoffAcceptSourceLockedForSocket:(int)socket generation:(uint64_t)generation;
 - (void)shutdownActiveClientsLocked;
-- (void)handleClient:(int)clientSocket listenerPort:(uint16_t)listenerPort;
+- (BOOL)handleClient:(int)clientSocket listenerPort:(uint16_t)listenerPort;
+- (NSDictionary *)liveStatusSnapshot;
+- (NSDictionary *)handleMCPRequestData:(NSData *)bodyData
+                               request:(MCPHTTPRequest *)httpReq
+                             statusOut:(int *)statusOut;
 - (NSString *)uploadFileNameFromRequestPath:(NSString *)path headers:(NSDictionary *)headers;
 - (void)handleUploadFileRequestPath:(NSString *)path
                              headers:(NSDictionary *)headers
@@ -1082,7 +1106,7 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 - (NSDictionary *)handleInitialize:(id)reqId params:(NSDictionary *)params;
 - (NSDictionary *)handleToolsList:(id)reqId;
 - (NSDictionary *)handleToolsCall:(id)reqId params:(NSDictionary *)params;
-- (NSDictionary *)lockedScreenGuardResponseForTool:(NSString *)toolName reqId:(id)reqId;
+- (NSDictionary *)lockedScreenGuardResponseForTool:(NSString *)toolName reqId:(id)reqId args:(NSDictionary *)args;
 - (NSDictionary *)executeButtonPress:(id)reqId button:(HIDButtonType)button args:(NSDictionary *)args label:(NSString *)label;
 - (BOOL)pressButtonSynchronously:(HIDButtonType)button duration:(NSTimeInterval)duration timeout:(NSTimeInterval)timeout error:(NSString **)error;
 - (NSDictionary *)executeWakeAndHome:(id)reqId args:(NSDictionary *)args;
@@ -1184,6 +1208,20 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 - (NSDictionary *)executeBackgroundImmortalityGovernor:(id)reqId args:(NSDictionary *)args;
 - (NSDictionary *)executeAppgroupIcloudAccountInspector:(id)reqId args:(NSDictionary *)args;
 - (NSDictionary *)executeWanCellularController:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeObserveScreen:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeTapTarget:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeFillTarget:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeBatchActions:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeWaitForCondition:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeHandleSystemAlert:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeAutoDismissPopups:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeWatchNotifications:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeGetNotifications:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeWaitForOTP:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeAppSnapshot:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeAppStoreAuth:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeAppStoreStatus:(id)reqId args:(NSDictionary *)args;
+- (NSDictionary *)executeAppStoreCancelDownloads:(id)reqId args:(NSDictionary *)args;
 - (NSString *)jsonTextForObject:(id)object;
 - (NSString *)jsonTextForDictionary:(NSDictionary *)dict;
 - (NSDictionary *)sanitizeFrontmostInfo:(NSDictionary *)info debug:(BOOL)debug;
@@ -1197,6 +1235,7 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
 - (NSDictionary *)mcpSuccess:(id)reqId structuredContent:(NSDictionary *)structuredContent;
 - (NSDictionary *)mcpSuccess:(id)reqId structuredContent:(NSDictionary *)structuredContent isError:(BOOL)isError;
 - (NSDictionary *)mcpSuccess:(id)reqId text:(NSString *)text structuredContent:(NSDictionary *)structuredContent isError:(BOOL)isError;
+- (NSDictionary *)mcpSuccess:(id)reqId text:(NSString *)text structuredContent:(NSDictionary *)structuredContent imageData:(NSData *)imageData mimeType:(NSString *)mimeType isError:(BOOL)isError;
 - (NSDictionary *)mcpError:(id)reqId code:(NSInteger)code message:(NSString *)message;
 - (void)sendJSONResponse:(int)socket status:(int)status body:(NSDictionary *)body requestLogId:(NSString *)requestLogId;
 - (void)sendErrorResponse:(int)socket status:(int)status message:(NSString *)message requestLogId:(NSString *)requestLogId;
@@ -1294,6 +1333,37 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
         _negotiatedProtocolVersion = MCP_PROTOCOL_VERSION_LATEST;
 
         __weak typeof(self) weakSelf = self;
+        [MCPEventBus sharedInstance].onWSRPCRequest = ^(NSDictionary *rpcRequest, NSString *sessionId, MCPWSRPCResponseBlock reply) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                if (reply) reply(nil);
+                return;
+            }
+            if ([sessionId isKindOfClass:[NSString class]] && sessionId.length > 0) {
+                @synchronized (strongSelf) {
+                    strongSelf->_sessionId = [sessionId copy];
+                }
+            }
+            NSString *wsMethod = [rpcRequest[@"method"] isKindOfClass:[NSString class]] ? rpcRequest[@"method"] : nil;
+            if ([wsMethod isEqualToString:@"notifications/cancelled"]) {
+                NSDictionary *wsParams = [rpcRequest[@"params"] isKindOfClass:[NSDictionary class]] ? rpcRequest[@"params"] : nil;
+                [MCPOCRRequestContext cancelRequest:wsParams[@"requestId"] session:sessionId];
+                if (reply) reply(nil);
+                return;
+            }
+            NSDictionary *wsResp = [strongSelf routeMCPRequest:rpcRequest];
+            if (reply) reply(wsResp);
+        };
+        [MCPAlertWatcher sharedInstance].onAlertEvent = ^(NSString *eventName, NSDictionary *payload) {
+            [[MCPEventBus sharedInstance] publishEvent:(eventName.length ? eventName : MCPEventTopicAlertAppeared) payload:payload];
+        };
+        [MCPNotificationWatcher sharedInstance].onNotificationEvent = ^(NSString *eventName, NSDictionary *payload) {
+            [[MCPEventBus sharedInstance] publishEvent:(eventName.length ? eventName : MCPEventTopicNotificationReceived) payload:payload];
+        };
+        [MCPAppStoreHybrid sharedInstance].onProgressEvent = ^(NSString *eventName, NSDictionary *payload) {
+            [[MCPEventBus sharedInstance] publishEvent:(eventName.length ? eventName : MCPEventTopicInstallProgress) payload:payload];
+        };
+
         _wanBridgeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         if (_wanBridgeTimer) {
             dispatch_source_set_timer(_wanBridgeTimer,
@@ -1540,7 +1610,8 @@ static const void *MCPServerLifecycleQueueKey = &MCPServerLifecycleQueueKey;
     _startRetryAttempt = 0;
 
     dispatch_resume(source);
-    MCP_LOG(@"MCP server started on port %d (dual-stack Wi-Fi + Cellular)", port);
+    [[MCPEventBus sharedInstance] start];
+    MCP_LOG(@"MCP server v%@ started on port %d (dual-stack Wi-Fi + Cellular + EventBus)", MCP_SERVER_VERSION, port);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_bonjourService) {
             [self->_bonjourService stop];
@@ -1771,29 +1842,7 @@ static int MCPConnectOutboundSocket(NSString *host,
 
 - (void)publishSSEEvent:(NSString *)eventType payload:(NSDictionary *)payload {
     if (!eventType.length) return;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:(payload ?: @{}) options:0 error:NULL];
-    NSString *jsonStr = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"{}";
-    NSString *frame = [NSString stringWithFormat:@"event: %@\ndata: %@\n\n", eventType, jsonStr ?: @"{}"];
-    NSData *bytes = [frame dataUsingEncoding:NSUTF8StringEncoding];
-    if (!bytes.length) return;
-
-    NSSet<MCPSSERegistration *> *snapshot;
-    @synchronized (_sseLock) { snapshot = [_sseClientSockets copy]; }
-    for (MCPSSERegistration *writer in snapshot) {
-        @synchronized (writer) {
-            @synchronized (_sseLock) {
-                if (![_sseClientSockets containsObject:writer]) continue;
-            }
-            if (![self writeAll:writer.fd data:bytes requestLogId:nil]) {
-                @synchronized (_sseLock) {
-                    if ([_sseClientSockets containsObject:writer]) {
-                        [_sseClientSockets removeObject:writer];
-                        shutdown(writer.fd, SHUT_RDWR);
-                    }
-                }
-            }
-        }
-    }
+    [[MCPEventBus sharedInstance] publishEvent:eventType payload:payload];
 }
 
 - (void)maintainWanBridgePool {
@@ -1947,15 +1996,18 @@ static int MCPConnectOutboundSocket(NSString *host,
     [self maintainWanBridgePool];
 
     if (handoffToHttp) {
+        BOOL tookOwnership = NO;
         @try {
             if (MCPConfigureAcceptedSocket(sock)) {
-                [self handleClient:sock listenerPort:(self.port ?: IOSMCPConfiguredPort())];
+                tookOwnership = [self handleClient:sock listenerPort:(self.port ?: IOSMCPConfiguredPort())];
             }
         } @finally {
             @synchronized (_wanBridgeLock) {
                 if (_wanBridgeActiveRequests > 0) _wanBridgeActiveRequests--;
             }
-            close(sock);
+            if (!tookOwnership) {
+                close(sock);
+            }
         }
     } else {
         close(sock);
@@ -2039,6 +2091,8 @@ static int MCPConnectOutboundSocket(NSString *host,
             self->_bonjourService = nil;
         }
     });
+    [[MCPAlertWatcher sharedInstance] stopAutoDismiss];
+    [[MCPEventBus sharedInstance] stop];
     @synchronized (_sseLock) {
         for (MCPSSERegistration *writer in _sseClientSockets) {
             shutdown(writer.fd, SHUT_RDWR);
@@ -2115,8 +2169,9 @@ static int MCPConnectOutboundSocket(NSString *host,
         _activeClients[clientIdentifier] = @(client);
 
         dispatch_async(_clientQueue, ^{
+            BOOL tookOwnership = NO;
             @try {
-                [self handleClient:client listenerPort:listenerPort];
+                tookOwnership = [self handleClient:client listenerPort:listenerPort];
             } @finally {
                 dispatch_sync(self->_lifecycleQueue, ^{
                     NSNumber *registeredSocket = self->_activeClients[clientIdentifier];
@@ -2124,7 +2179,9 @@ static int MCPConnectOutboundSocket(NSString *host,
                         [self->_activeClients removeObjectForKey:clientIdentifier];
                     }
                 });
-                close(client);
+                if (!tookOwnership) {
+                    close(client);
+                }
             }
         });
     }
@@ -2165,302 +2222,336 @@ static int MCPConnectOutboundSocket(NSString *host,
 
 #pragma mark - HTTP Handling
 
-- (void)handleClient:(int)clientSocket listenerPort:(uint16_t)listenerPort {
-    NSDate *requestStart = [NSDate date];
-    NSString *requestLogId = MCPNextLogRequestId();
-
-    size_t capacity = 8 * 1024;
-    char *buffer = malloc(capacity);
-    if (!buffer) return;
-
-    ssize_t totalRead = 0;
-    ssize_t headerEnd = -1;
-
-    // Read until we have all headers (\r\n\r\n)
-    while (totalRead < HTTP_BUF_SIZE - 1) {
-        if ((size_t)totalRead == capacity - 1) {
-            size_t next = MIN(capacity * 2, (size_t)HTTP_BUF_SIZE);
-            char *grown = realloc(buffer, next);
-            if (!grown) { free(buffer); return; }
-            buffer = grown;
-            capacity = next;
-        }
-        ssize_t start = totalRead > 3 ? totalRead - 3 : 0;
-        ssize_t n = read(clientSocket, buffer + totalRead, capacity - 1 - (size_t)totalRead);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        totalRead += n;
-        buffer[totalRead] = '\0';
-
-        char *sep = strstr(buffer + start, "\r\n\r\n");
-        if (!sep && memchr(buffer + start, 0, (size_t)(totalRead - start))) break;
-        if (sep) {
-            headerEnd = sep - buffer + 4;
-            break;
-        }
+static NSDictionary<NSString *, NSString *> *MCPParseQueryParamsDict(NSString *queryString) {
+    if (!queryString.length) return nil;
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    for (NSString *pair in [queryString componentsSeparatedByString:@"&"]) {
+        if (!pair.length) continue;
+        NSRange eq = [pair rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *name = [pair substringToIndex:eq.location];
+        NSString *val = [pair substringFromIndex:eq.location + 1];
+        val = [val stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+        val = [val stringByRemovingPercentEncoding] ?: val;
+        if (name.length > 0) out[name] = val;
     }
+    return out.count ? out : nil;
+}
 
-    if (headerEnd < 0) {
-        [MCPLogger log:@"http_request_failed req=%@ sock=%d stage=headers error=bad_request durationMs=%.0f",
-         requestLogId,
-         clientSocket,
-         [[NSDate date] timeIntervalSinceDate:requestStart] * 1000.0];
-        [self sendErrorResponse:clientSocket status:400 message:@"Bad Request" requestLogId:requestLogId];
-        free(buffer);
-        return;
+- (NSDictionary *)liveStatusSnapshot {
+    return @{
+        @"cellular": [[SystemCapabilitiesManager sharedInstance] cellularRadioSnapshotWithEgressProbe:NO] ?: @{},
+        @"public_tunnel": [[SystemCapabilitiesManager sharedInstance] publicTunnelStatus] ?: @{},
+        @"rotation_state": [[SystemCapabilitiesManager sharedInstance] latestRotationState] ?: @{}
+    };
+}
+
+- (BOOL)handleClient:(int)clientSocket listenerPort:(uint16_t)listenerPort {
+    MCPHTTPConnection *conn = [[MCPHTTPConnection alloc] init];
+    conn.defaultProtocolVersion = [self negotiatedProtocolVersion];
+    conn.defaultSessionId = [self currentSessionId];
+    conn.logCallback = ^(NSString *line) {
+        [MCPLogger log:@"%@", line];
+    };
+    __weak typeof(self) weakSelf = self;
+    conn.largeWriteAcquire = ^BOOL(int sock, unsigned long long bytes, NSString *reqLogId) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return NO;
+        return [strongSelf tryAcquireLargeResponseSlotForSocket:sock bytes:bytes requestLogId:reqLogId];
+    };
+    conn.largeWriteRelease = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf) [strongSelf releaseLargeResponseSlot];
+    };
+
+    return [conn serveSocket:clientSocket
+                listenerPort:listenerPort
+                 shouldAbort:^BOOL {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        return !strongSelf || !strongSelf.isRunning;
     }
-
-    // Parse request line and headers
-    NSString *headerStr = [[NSString alloc] initWithBytes:buffer length:headerEnd encoding:NSUTF8StringEncoding];
-    NSString *method = nil;
-    NSString *path = nil;
-    NSInteger contentLength = -1;
-    NSMutableDictionary *headers = [NSMutableDictionary dictionary];
-
-    NSArray *lines = [headerStr componentsSeparatedByString:@"\r\n"];
-    if (lines.count > 0) {
-        NSArray *parts = [lines[0] componentsSeparatedByString:@" "];
-        if (parts.count >= 2) {
-            method = parts[0];
-            path = parts[1];
-        }
-    }
-
-    for (NSString *line in lines) {
-        NSRange colon = [line rangeOfString:@":"];
-        if (colon.location == NSNotFound) continue;
-        NSString *name = [[line substringToIndex:colon.location] lowercaseString];
-        NSString *value = [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (name.length > 0) {
-            headers[name] = value ?: @"";
-        }
-    }
-    NSString *contentLengthHeader = headers[@"content-length"];
-    BOOL invalidLength = contentLengthHeader && !contentLengthHeader.length;
-    if (contentLengthHeader.length) {
-        contentLength = 0;
-        for (NSUInteger i = 0; i < contentLengthHeader.length; ++i) {
-            unichar c = [contentLengthHeader characterAtIndex:i];
-            if (c < '0' || c > '9') { invalidLength = YES; break; }
-            NSInteger digit = c - '0';
-            contentLength = contentLength > (NSIntegerMax - digit) / 10
-                ? NSIntegerMax : contentLength * 10 + digit;
-        }
-    }
-    NSString *transferEncoding = [headers[@"transfer-encoding"] lowercaseString] ?: @"";
-    BOOL chunkedBody = [transferEncoding containsString:@"chunked"];
-    NSString *protocolVersionHeader = headers[@"mcp-protocol-version"];
-
-    ssize_t bodyReceived = totalRead - headerEnd;
-    NSString *basePath = MCPBasePath(path);
-    BOOL suppressSuccessfulHealthLog = [method isEqualToString:@"GET"] && [basePath isEqualToString:@"/health"];
-    if (!suppressSuccessfulHealthLog) {
-        [MCPLogger log:@"http_request req=%@ sock=%d method=%@ path=%@ contentLength=%ld transferEncoding=%@ protocolVersion=%@ initialBodyBytes=%ld",
-         requestLogId,
-         clientSocket,
-         method ?: @"<nil>",
-         basePath ?: @"<nil>",
-         (long)contentLength,
-         transferEncoding.length ? transferEncoding : @"identity",
-         protocolVersionHeader.length ? protocolVersionHeader : @"-",
-         (long)MAX((ssize_t)0, bodyReceived)];
-    }
-
-    if ([basePath isEqualToString:@"/mcp"] && protocolVersionHeader.length > 0) {
-        if (!MCPSupportsProtocolVersion(protocolVersionHeader)) {
-            [self sendErrorResponse:clientSocket
-                              status:400
-                             message:[NSString stringWithFormat:@"Unsupported MCP protocol version: %@", protocolVersionHeader]
-                        requestLogId:requestLogId];
-            free(buffer);
+              requestHandler:^(MCPHTTPRequest *req, MCPHTTPConnection *httpConn, BOOL *outTookOwnership, BOOL *outForceClose) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            if (outForceClose) *outForceClose = YES;
             return;
         }
-        [self setNegotiatedProtocolVersion:protocolVersionHeader];
-    }
+        MCPHTTPAbortCheck abortCheck = ^BOOL { return !strongSelf.isRunning; };
+        NSString *basePath = req.path ?: @"/";
+        NSString *method = req.method ?: @"";
+        NSString *protoHdr = req.protocolVersion;
 
-    // Optional API Bearer Token authentication (configured via MCP wan_cellular_controller; /health remains readable without leaking token)
-    if (IOSMCPApiAuthEnabled() && IOSMCPApiAuthToken().length > 0 && ![basePath isEqualToString:@"/health"]) {
-        NSString *expectedTok = IOSMCPApiAuthToken();
-        NSString *authHdr = headers[@"authorization"] ?: @"";
-        NSString *providedTok = @"";
-        if ([authHdr.lowercaseString hasPrefix:@"bearer "] && authHdr.length > 7) {
-            providedTok = [[authHdr substringFromIndex:7] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([basePath isEqualToString:@"/mcp"] && protoHdr.length > 0) {
+            if (!MCPSupportsProtocolVersion(protoHdr)) {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:400
+                                     message:[NSString stringWithFormat:@"Unsupported MCP protocol version: %@", protoHdr]
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:NO
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                if (outForceClose) *outForceClose = YES;
+                return;
+            }
+            [strongSelf setNegotiatedProtocolVersion:protoHdr];
+            httpConn.defaultProtocolVersion = protoHdr;
         }
-        if (!providedTok.length) {
-            NSURLComponents *ac = [NSURLComponents componentsWithString:path];
-            for (NSURLQueryItem *qi in ac.queryItems) {
-                if ([qi.name isEqualToString:@"token"] && qi.value.length > 0) {
-                    providedTok = qi.value;
-                    break;
-                }
+
+        // Optional constant-time Bearer token auth (/health remains readable without leaking token).
+        if (IOSMCPApiAuthEnabled() && IOSMCPApiAuthToken().length > 0 && ![basePath isEqualToString:@"/health"]) {
+            if (![MCPHTTPConnection authorizeRequest:req expectedBearerToken:IOSMCPApiAuthToken()]) {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:401
+                                     message:@"Unauthorized: valid Bearer token required"
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:NO
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                if (outForceClose) *outForceClose = YES;
+                return;
             }
         }
-        if (![providedTok isEqualToString:expectedTok]) {
-            [self sendErrorResponse:clientSocket status:401 message:@"Unauthorized: valid Bearer token required" requestLogId:requestLogId];
-            free(buffer);
-            return;
-        }
-    }
 
-    if (invalidLength && [method isEqualToString:@"POST"] &&
-        ([basePath isEqualToString:@"/upload_file"] || (!chunkedBody && [basePath isEqualToString:@"/mcp"]))) {
-        [self sendErrorResponse:clientSocket status:400 message:@"Invalid Content-Length" requestLogId:requestLogId];
-        free(buffer);
-        return;
-    }
-    // Route request
-    if ([method isEqualToString:@"POST"] && [basePath isEqualToString:@"/mcp"]) {
-        NSString *expect = [headers[@"expect"] lowercaseString] ?: @"";
-        if ([expect containsString:@"100-continue"]) {
-            NSData *continueData = [@"HTTP/1.1 100 Continue\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
-            [self writeAll:clientSocket data:continueData requestLogId:requestLogId];
-        }
-
-        if (chunkedBody) {
-            int errorStatus = 400;
-            NSString *errorMessage = nil;
-            NSData *bodyData = [self readChunkedMCPBodyFromSocket:clientSocket
-                                                      initialBody:buffer + headerEnd
-                                                initialBodyLength:MAX((ssize_t)0, bodyReceived)
-                                                      errorStatus:&errorStatus
-                                                     errorMessage:&errorMessage];
+        if ([method isEqualToString:@"POST"] && [basePath isEqualToString:@"/mcp"]) {
+            int readErrStatus = 400;
+            NSString *readErrMsg = nil;
+            NSData *bodyData = [httpConn readMCPBodyForRequest:req
+                                                   shouldAbort:abortCheck
+                                                   errorStatus:&readErrStatus
+                                                  errorMessage:&readErrMsg];
             if (!bodyData) {
-                [self sendErrorResponse:clientSocket status:errorStatus message:errorMessage ?: @"Invalid chunked MCP request body" requestLogId:requestLogId];
-                free(buffer);
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:readErrStatus
+                                     message:(readErrMsg ?: @"Invalid MCP request body")
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:NO
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                if (outForceClose) *outForceClose = YES;
                 return;
             }
 
-            [self handleMCPRequest:bodyData clientSocket:clientSocket requestLogId:requestLogId session:headers[@"mcp-session-id"]];
-            free(buffer);
-            return;
-        }
+            int respStatus = 200;
+            NSDictionary *response = [strongSelf handleMCPRequestData:bodyData request:req statusOut:&respStatus];
+            httpConn.defaultSessionId = [strongSelf currentSessionId];
+            httpConn.defaultProtocolVersion = [strongSelf negotiatedProtocolVersion];
 
-        if (contentLength < 0) contentLength = 0;
-        if (contentLength > HTTP_BUF_SIZE - headerEnd - 1) {
-            [self sendErrorResponse:clientSocket status:413 message:@"MCP request body too large" requestLogId:requestLogId];
-            free(buffer);
-            return;
-        }
-
-        size_t needed = (size_t)headerEnd + (size_t)contentLength + 1;
-        if (needed > capacity) {
-            char *grown = realloc(buffer, needed);
-            if (!grown) { free(buffer); return; }
-            buffer = grown;
-        }
-        while (bodyReceived < contentLength) {
-            ssize_t n = read(clientSocket, buffer + totalRead, (size_t)(contentLength - bodyReceived));
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            totalRead += n;
-            bodyReceived += n;
-        }
-        buffer[totalRead] = '\0';
-
-        if (bodyReceived < contentLength) {
-            [self sendErrorResponse:clientSocket status:400 message:@"Incomplete MCP request body" requestLogId:requestLogId];
-            free(buffer);
-            return;
-        }
-
-        NSData *bodyData = [NSData dataWithBytes:buffer + headerEnd length:MIN(bodyReceived, contentLength)];
-        [self handleMCPRequest:bodyData clientSocket:clientSocket requestLogId:requestLogId session:headers[@"mcp-session-id"]];
-    } else if ([basePath isEqualToString:@"/mcp"]) {
-        [self sendMethodNotAllowedResponse:clientSocket allowedMethods:@"POST" message:@"Method Not Allowed" requestLogId:requestLogId];
-    } else if ([method isEqualToString:@"POST"] && [basePath isEqualToString:@"/upload_file"]) {
-        [self handleUploadFileRequestPath:path
-                                  headers:headers
-                            contentLength:contentLength
-                              initialBody:buffer + headerEnd
-                        initialBodyLength:MAX((ssize_t)0, MIN(bodyReceived, (ssize_t)MAX(contentLength, 0)))
-                             clientSocket:clientSocket
-                              requestLogId:requestLogId];
-    } else if ([basePath isEqualToString:@"/upload_file"]) {
-        [self sendMethodNotAllowedResponse:clientSocket allowedMethods:@"POST" message:@"Method Not Allowed" requestLogId:requestLogId];
-    } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/download_file"]) {
-        [self handleDownloadFileRequestPath:path clientSocket:clientSocket requestLogId:requestLogId];
-    } else if ([basePath isEqualToString:@"/download_file"]) {
-        [self sendMethodNotAllowedResponse:clientSocket allowedMethods:@"GET" message:@"Method Not Allowed" requestLogId:requestLogId];
-    } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/stream.mjpeg"]) {
-        NSInteger fps = 15;
-        CGFloat quality = 0.65;
-        NSInteger maxFrames = 300;
-        NSURLComponents *comp = [NSURLComponents componentsWithString:path];
-        for (NSURLQueryItem *item in comp.queryItems) {
-            if ([item.name isEqualToString:@"fps"] && item.value.length > 0) fps = [item.value integerValue];
-            else if ([item.name isEqualToString:@"quality"] && item.value.length > 0) quality = (CGFloat)[item.value doubleValue];
-            else if ([item.name isEqualToString:@"max_frames"] && item.value.length > 0) maxFrames = [item.value integerValue];
-        }
-        [[ScreenStreamer sharedInstance] streamMJPEGToSocket:clientSocket fps:fps quality:quality maxFrames:maxFrames];
-    } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/events"]) {
-        NSString *sseHdr = @"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-        NSData *hdrBytes = [sseHdr dataUsingEncoding:NSUTF8StringEncoding];
-        if ([self writeAll:clientSocket data:hdrBytes requestLogId:requestLogId]) {
-            NSDictionary *initSnap = @{
-                @"cellular": [[SystemCapabilitiesManager sharedInstance] cellularRadioSnapshotWithEgressProbe:NO],
+            if (response) {
+                if (![httpConn writeJSONToSocket:req.clientSocket
+                                          status:respStatus
+                                            body:response
+                                       sessionId:[strongSelf currentSessionId]
+                                 protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                       keepAlive:req.keepAlive
+                                     shouldAbort:abortCheck
+                                    requestLogId:req.requestLogId]) {
+                    if (outForceClose) *outForceClose = YES;
+                }
+            } else {
+                if (![httpConn writeEmptyToSocket:req.clientSocket
+                                           status:(respStatus > 0 ? respStatus : 202)
+                                        sessionId:[strongSelf currentSessionId]
+                                  protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                        keepAlive:req.keepAlive
+                                      shouldAbort:abortCheck
+                                     requestLogId:req.requestLogId]) {
+                    if (outForceClose) *outForceClose = YES;
+                }
+            }
+        } else if ([basePath isEqualToString:@"/mcp"]) {
+            [httpConn writeMethodNotAllowedToSocket:req.clientSocket
+                                     allowedMethods:@"POST"
+                                            message:@"Method Not Allowed"
+                                    protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                          keepAlive:req.keepAlive
+                                        shouldAbort:abortCheck
+                                       requestLogId:req.requestLogId];
+        } else if ([method isEqualToString:@"POST"] && [basePath isEqualToString:@"/upload_file"]) {
+            int upStatus = 400;
+            NSString *upErr = nil;
+            NSDictionary *upBody = [httpConn streamUploadForRequest:req
+                                                    uploadDirectory:MCPResolvedJailbreakPath(MCP_UPLOAD_DIR)
+                                                           maxBytes:kMCPHTTPMaxUploadBytes
+                                                        shouldAbort:abortCheck
+                                                        errorStatus:&upStatus
+                                                       errorMessage:&upErr];
+            if (!upBody) {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:upStatus
+                                     message:(upErr ?: @"File upload failed")
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:NO
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                if (outForceClose) *outForceClose = YES;
+            } else {
+                [httpConn writeJSONToSocket:req.clientSocket
+                                     status:200
+                                       body:upBody
+                                  sessionId:[strongSelf currentSessionId]
+                            protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                  keepAlive:req.keepAlive
+                                shouldAbort:abortCheck
+                               requestLogId:req.requestLogId];
+            }
+        } else if ([basePath isEqualToString:@"/upload_file"]) {
+            [httpConn writeMethodNotAllowedToSocket:req.clientSocket
+                                     allowedMethods:@"POST"
+                                            message:@"Method Not Allowed"
+                                    protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                          keepAlive:req.keepAlive
+                                        shouldAbort:abortCheck
+                                       requestLogId:req.requestLogId];
+        } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/download_file"]) {
+            NSDictionary *deviceState = [[ScreenManager sharedInstance] deviceInteractionState];
+            if (MCPDeviceStateRequiresWakeOrUnlock(deviceState)) {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:403
+                                     message:@"Device is locked or screen is off; wake the device before downloading files"
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:req.keepAlive
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                return;
+            }
+            NSString *filePath = [req queryParameter:@"path"];
+            if (!filePath.length) {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:400
+                                     message:@"Missing required query parameter: path"
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:req.keepAlive
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                return;
+            }
+            BOOL isTemporary = NO;
+            NSString *resolveError = nil;
+            NSString *diskPath = [[FileSystemManager sharedInstance] resolveDownloadPath:filePath
+                                                                             isTemporary:&isTemporary
+                                                                                   error:&resolveError];
+            if (!diskPath) {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:404
+                                     message:(resolveError ?: @"File not found")
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:req.keepAlive
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                return;
+            }
+            int dlStatus = 500;
+            NSString *dlErr = nil;
+            BOOL ok = NO;
+            @try {
+                ok = [httpConn streamDownloadFileAtPath:diskPath
+                                           downloadName:(filePath.lastPathComponent ?: @"file")
+                                                request:req
+                                            shouldAbort:abortCheck
+                                            errorStatus:&dlStatus
+                                           errorMessage:&dlErr];
+            } @finally {
+                if (isTemporary) [[NSFileManager defaultManager] removeItemAtPath:diskPath error:nil];
+            }
+            if (!ok) {
+                if (dlStatus >= 400 && dlErr.length) {
+                    [httpConn writeErrorToSocket:req.clientSocket
+                                          status:dlStatus
+                                         message:dlErr
+                                 protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                       keepAlive:NO
+                                     shouldAbort:abortCheck
+                                    requestLogId:req.requestLogId];
+                }
+                if (outForceClose) *outForceClose = YES;
+            }
+        } else if ([basePath isEqualToString:@"/download_file"]) {
+            [httpConn writeMethodNotAllowedToSocket:req.clientSocket
+                                     allowedMethods:@"GET"
+                                            message:@"Method Not Allowed"
+                                    protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                          keepAlive:req.keepAlive
+                                        shouldAbort:abortCheck
+                                       requestLogId:req.requestLogId];
+        } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/stream.mjpeg"]) {
+            NSInteger fps = 15;
+            CGFloat quality = 0.65;
+            NSInteger maxFrames = 300;
+            NSString *fpsStr = [req queryParameter:@"fps"];
+            NSString *qStr = [req queryParameter:@"quality"];
+            NSString *mfStr = [req queryParameter:@"max_frames"];
+            if (fpsStr.length) fps = [fpsStr integerValue];
+            if (qStr.length) quality = (CGFloat)[qStr doubleValue];
+            if (mfStr.length) maxFrames = [mfStr integerValue];
+            [[ScreenStreamer sharedInstance] streamMJPEGToSocket:req.clientSocket fps:fps quality:quality maxFrames:maxFrames];
+            if (outForceClose) *outForceClose = YES;
+        } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/events"]) {
+            NSDictionary<NSString *, NSString *> *qp = MCPParseQueryParamsDict(req.queryString);
+            BOOL adopted = [[MCPEventBus sharedInstance] acceptSSEClientSocket:req.clientSocket
+                                                                       headers:req.headers
+                                                                     sessionId:(req.sessionId ?: [strongSelf currentSessionId])
+                                                                   queryParams:qp
+                                                               initialSnapshot:[strongSelf liveStatusSnapshot]];
+            if (adopted) {
+                if (outTookOwnership) *outTookOwnership = YES;
+            } else {
+                if (outForceClose) *outForceClose = YES;
+            }
+        } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/ws"]) {
+            NSDictionary<NSString *, NSString *> *qp = MCPParseQueryParamsDict(req.queryString);
+            BOOL adopted = [[MCPEventBus sharedInstance] acceptWebSocketClientSocket:req.clientSocket
+                                                                             headers:req.headers
+                                                                           sessionId:(req.sessionId ?: [strongSelf currentSessionId])
+                                                                         queryParams:qp
+                                                                         initialBody:req.initialBody
+                                                                     initialSnapshot:[strongSelf liveStatusSnapshot]];
+            if (adopted) {
+                if (outTookOwnership) *outTookOwnership = YES;
+            } else {
+                [httpConn writeErrorToSocket:req.clientSocket
+                                      status:400
+                                     message:@"Invalid WebSocket upgrade request"
+                             protocolVersion:[strongSelf negotiatedProtocolVersion]
+                                   keepAlive:NO
+                                 shouldAbort:abortCheck
+                                requestLogId:req.requestLogId];
+                if (outForceClose) *outForceClose = YES;
+            }
+        } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/health"]) {
+            NSDictionary *cellSnap = [[SystemCapabilitiesManager sharedInstance] cellularRadioSnapshotWithEgressProbe:NO];
+            NSDictionary *health = @{
+                @"status": @"ok",
+                @"server": MCP_SERVER_NAME,
+                @"version": MCP_SERVER_VERSION,
+                @"port": @(req.listenerPort),
+                @"auth_required": (IOSMCPApiAuthEnabled() && IOSMCPApiAuthToken().length > 0) ? @YES : @NO,
+                @"protocolVersion": [strongSelf negotiatedProtocolVersion],
+                @"supportedProtocolVersions": MCPSupportedProtocolVersions(),
+                @"network": IOSMCPNetworkInterfacesSummary(),
+                @"cellular": cellSnap ?: @{},
+                @"wan_bridge": [strongSelf wanBridgeStatusSummary],
+                @"event_bus": [[MCPEventBus sharedInstance] statusSummary] ?: @{},
                 @"public_tunnel": [[SystemCapabilitiesManager sharedInstance] publicTunnelStatus],
                 @"rotation_state": [[SystemCapabilitiesManager sharedInstance] latestRotationState]
             };
-            NSData *initJson = [NSJSONSerialization dataWithJSONObject:initSnap options:0 error:NULL];
-            NSString *initFrame = [NSString stringWithFormat:@"event: connected\ndata: %@\n\n",
-                                   initJson ? [[NSString alloc] initWithData:initJson encoding:NSUTF8StringEncoding] : @"{}"];
-            NSData *initial = [initFrame dataUsingEncoding:NSUTF8StringEncoding];
-            if ([self writeAll:clientSocket data:initial requestLogId:requestLogId]) {
-                MCPSSERegistration *writer = [MCPSSERegistration new];
-                writer.fd = clientSocket;
-                NSData *ping = [@": keepalive\n\n" dataUsingEncoding:NSUTF8StringEncoding];
-                @try {
-                    @synchronized (_sseLock) { [_sseClientSockets addObject:writer]; }
-                    struct pollfd pfd = {.fd = clientSocket, .events = POLLIN};
-                    for (int tick = 0; tick < 60 && self.isRunning; ++tick) {
-                        int pr;
-                        do { pr = poll(&pfd, 1, 15000); } while (pr < 0 && errno == EINTR);
-                        if (pr < 0 || (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) break;
-                        if (pr == 0) {
-                            @synchronized (writer) {
-                                @synchronized (_sseLock) {
-                                    if (![_sseClientSockets containsObject:writer]) break;
-                                }
-                                if (![self writeAll:clientSocket data:ping requestLogId:requestLogId]) break;
-                            }
-                            continue;
-                        }
-                        char buf[64];
-                        ssize_t n;
-                        do { n = read(clientSocket, buf, sizeof(buf)); } while (n < 0 && errno == EINTR);
-                        if (n <= 0) break;
-                    }
-                } @finally {
-                    @synchronized (writer) {
-                        @synchronized (_sseLock) {
-                            [_sseClientSockets removeObject:writer];
-                        }
-                    }
-                }
-            }
+            [httpConn writeJSONToSocket:req.clientSocket
+                                 status:200
+                                   body:health
+                              sessionId:[strongSelf currentSessionId]
+                        protocolVersion:[strongSelf negotiatedProtocolVersion]
+                              keepAlive:req.keepAlive
+                            shouldAbort:abortCheck
+                           requestLogId:nil];
+        } else {
+            [httpConn writeErrorToSocket:req.clientSocket
+                                  status:404
+                                 message:@"Not Found"
+                         protocolVersion:[strongSelf negotiatedProtocolVersion]
+                               keepAlive:req.keepAlive
+                             shouldAbort:abortCheck
+                            requestLogId:req.requestLogId];
         }
-    } else if ([method isEqualToString:@"GET"] && [basePath isEqualToString:@"/health"]) {
-        NSDictionary *cellSnap = [[SystemCapabilitiesManager sharedInstance] cellularRadioSnapshotWithEgressProbe:NO];
-        NSDictionary *health = @{
-            @"status": @"ok",
-            @"server": MCP_SERVER_NAME,
-            @"version": MCP_SERVER_VERSION,
-            @"port": @(listenerPort),
-            @"auth_required": (IOSMCPApiAuthEnabled() && IOSMCPApiAuthToken().length > 0) ? @YES : @NO,
-            @"protocolVersion": [self negotiatedProtocolVersion],
-            @"supportedProtocolVersions": MCPSupportedProtocolVersions(),
-            @"network": IOSMCPNetworkInterfacesSummary(),
-            @"cellular": cellSnap ?: @{},
-            @"wan_bridge": [self wanBridgeStatusSummary],
-            @"public_tunnel": [[SystemCapabilitiesManager sharedInstance] publicTunnelStatus],
-            @"rotation_state": [[SystemCapabilitiesManager sharedInstance] latestRotationState]
-        };
-        [self sendJSONResponse:clientSocket status:200 body:health requestLogId:nil];
-    } else {
-        [self sendErrorResponse:clientSocket status:404 message:@"Not Found" requestLogId:requestLogId];
-    }
-
-    free(buffer);
+    }];
 }
 
 - (NSData *)readChunkedMCPBodyFromSocket:(int)clientSocket
@@ -2920,6 +3011,117 @@ static NSString *MCPLogId(id reqId) {
         raw = [reqId description];
     }
     return MCPLogSnippet(raw, 128);
+}
+
+- (NSDictionary *)handleMCPRequestData:(NSData *)bodyData
+                               request:(MCPHTTPRequest *)httpReq
+                             statusOut:(int *)statusOut {
+    if (statusOut) *statusOut = 200;
+    NSString *session = httpReq.sessionId;
+    NSString *requestLogId = httpReq.requestLogId;
+    int clientSocket = httpReq.clientSocket;
+    if ([session isKindOfClass:[NSString class]] && session.length > 0) {
+        @synchronized (self) {
+            if (![_sessionId isEqualToString:session]) {
+                _sessionId = [session copy];
+                NSString *sessFile = [MCPResolvedJailbreakPath(@"/var/mobile/Library/Caches/ios-mcp-work") stringByAppendingPathComponent:@".mcp_session_id"];
+                [_sessionId writeToFile:sessFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+        }
+    }
+    NSDate *mcpStart = [NSDate date];
+    id logReqId = nil;
+    NSString *methodName = @"<parse_error>";
+    NSString *toolName = nil;
+    MCPOCRRequestContext *ocrContext = nil;
+
+    @try {
+        NSError *jsonError = nil;
+        id jsonObj = [NSJSONSerialization JSONObjectWithData:bodyData options:0 error:&jsonError];
+        if (jsonError || ![jsonObj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *errResp = @{
+                @"jsonrpc": @"2.0",
+                @"id": [NSNull null],
+                @"error": @{@"code": @(-32700), @"message": @"Parse error"}
+            };
+            [MCPLogger log:@"mcp_request req=%@ sock=%d id=- method=%@ tool=- response=error errorCode=-32700 errorMsg=Parse error durationMs=%.0f",
+             requestLogId ?: @"-", clientSocket, methodName,
+             [[NSDate date] timeIntervalSinceDate:mcpStart] * 1000.0];
+            return errResp;
+        }
+
+        NSDictionary *request = (NSDictionary *)jsonObj;
+        logReqId = request[@"id"];
+        methodName = [request[@"method"] isKindOfClass:[NSString class]] ? request[@"method"] : @"<missing>";
+        NSDictionary *params = [request[@"params"] isKindOfClass:[NSDictionary class]] ? request[@"params"] : nil;
+        if ([methodName isEqualToString:@"tools/call"]) {
+            toolName = [params[@"name"] isKindOfClass:[NSString class]] ? params[@"name"] : @"<missing>";
+        }
+
+        if ([methodName isEqualToString:@"notifications/cancelled"]) {
+            [MCPOCRRequestContext cancelRequest:params[@"requestId"] session:session];
+            if (statusOut) *statusOut = 202;
+            return nil;
+        }
+        NSDictionary *arguments = [params[@"arguments"] isKindOfClass:NSDictionary.class] ? params[@"arguments"] : nil;
+        BOOL performsOCR = [toolName isEqualToString:@"ocr_screen"];
+        if ([toolName isEqualToString:@"describe_screen"]) {
+            BOOL includeOCR = NO;
+            performsOCR = MCPBoolFromArgs(arguments, @"include_ocr", NO, &includeOCR, NULL) && includeOCR;
+        }
+        if (performsOCR && [(arguments[@"engine"] ?: [OCRManager defaultEngine]) isEqual:@"paddleocr"]) {
+            ocrContext = [MCPOCRRequestContext beginRequest:request[@"id"] session:session socket:clientSocket];
+            if (!ocrContext) {
+                return [self mcpError:request[@"id"] code:-32600 message:@"Duplicate active OCR request id"];
+            }
+        }
+        NSDictionary *response = [self routeMCPRequest:request];
+        NSString *responseKind = @"notification";
+        NSString *detail = @"";
+        if ([response[@"error"] isKindOfClass:[NSDictionary class]]) {
+            responseKind = @"error";
+            NSDictionary *err = response[@"error"];
+            detail = [NSString stringWithFormat:@" errorCode=%@ errorMsg=%@",
+                      err[@"code"] ?: @"?",
+                      MCPLogSnippet([err[@"message"] isKindOfClass:[NSString class]] ? err[@"message"] : nil, 256)];
+        } else if ([response[@"result"] isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *result = response[@"result"];
+            if ([result[@"isError"] respondsToSelector:@selector(boolValue)] && [result[@"isError"] boolValue]) {
+                responseKind = @"tool_error";
+                NSString *errText = MCPFirstResultText(result);
+                if ([toolName isEqualToString:@"run_command"] && MCPRunCommandResultTextHasExitCode(errText)) {
+                    detail = @" errorText=<see run_command line>";
+                } else {
+                    detail = [NSString stringWithFormat:@" errorText=%@", MCPLogSnippet(errText, 256)];
+                }
+            } else {
+                responseKind = @"result";
+            }
+        }
+        [MCPLogger log:@"mcp_request req=%@ sock=%d id=%@ method=%@ tool=%@ response=%@%@ durationMs=%.0f",
+         requestLogId ?: @"-", clientSocket, MCPLogId(request[@"id"]), methodName ?: @"<nil>",
+         toolName ?: @"-", responseKind, detail,
+         [[NSDate date] timeIntervalSinceDate:mcpStart] * 1000.0];
+
+        if (!response && statusOut) *statusOut = 202;
+        return response;
+    } @catch (NSException *exception) {
+        MCP_LOG(@"Unhandled exception while processing MCP request: %@ - %@", exception.name, exception.reason);
+        [MCPLogger log:@"mcp_request req=%@ sock=%d id=%@ method=%@ tool=%@ response=error errorCode=-32000 errorMsg=%@ durationMs=%.0f",
+         requestLogId ?: @"-", clientSocket, MCPLogId(logReqId), methodName ?: @"<exception>",
+         toolName ?: @"-", MCPLogSnippet(exception.reason ?: exception.name ?: @"unknown", 256),
+         [[NSDate date] timeIntervalSinceDate:mcpStart] * 1000.0];
+        return @{
+            @"jsonrpc": @"2.0",
+            @"id": [NSNull null],
+            @"error": @{
+                @"code": @(-32000),
+                @"message": [NSString stringWithFormat:@"Internal server exception: %@", exception.reason ?: exception.name ?: @"unknown"]
+            }
+        };
+    } @finally {
+        [ocrContext finish];
+    }
 }
 
 - (void)handleMCPRequest:(NSData *)bodyData clientSocket:(int)clientSocket requestLogId:(NSString *)requestLogId session:(NSString *)session {
@@ -4341,36 +4543,6 @@ static NSString *MCPLogId(id reqId) {
             }
         },
         @{
-            @"name": @"appstore_install",
-            @"description": @"Zero-UI headless App Store acquisition & installation using StoreServices / AppStoreDaemon and the device's active signed-in Apple ID session. Acquires and installs any free or previously purchased App Store app in the background with zero user prompts.",
-            @"inputSchema": @{
-                @"type": @"object",
-                @"properties": @{
-                    @"bundle_id": @{@"type": @"string", @"description": @"Target App Store bundle identifier (optional if adam_id is provided)."},
-                    @"adam_id": @{@"type": @"integer", @"description": @"Numeric App Store trackId / salableAdamId (optional if bundle_id is provided)."},
-                    @"country": @{@"type": @"string", @"description": @"Storefront country code (default 'US')."},
-                    @"wait_for_install": @{@"type": @"boolean", @"description": @"Block until download and installd registration complete (default true)."},
-                    @"timeout": @{@"type": @"number", @"description": @"Maximum wait timeout in seconds when wait_for_install=true (default 120, max 300)."}
-                }
-            }
-        },
-        @{
-            @"name": @"appstore_downgrade",
-            @"description": @"Direct historical version installer powered by mineek/MuffinStore's buyParameters appExtVrsId injection engine. Forces itunesstored / appstored to download and install any older historical release of an App Store app directly from Apple's CDN with a genuine FairPlay signature while preserving the app's sandbox DataContainer (Documents/Library/tmp).",
-            @"inputSchema": @{
-                @"type": @"object",
-                @"properties": @{
-                    @"bundle_id": @{@"type": @"string", @"description": @"Target app bundle identifier (optional if adam_id is provided)."},
-                    @"adam_id": @{@"type": @"integer", @"description": @"Numeric App Store trackId / salableAdamId."},
-                    @"version": @{@"type": @"string", @"description": @"Target semantic version string (e.g. '2.4.1'), 'previous' / 'N-1' for the build immediately prior to the current version, or 'oldest' for the earliest build."},
-                    @"app_ext_vrs_id": @{@"type": @"string", @"description": @"Explicit numeric softwareVersionExternalIdentifier (appExtVrsId) from appstore_search_and_versions."},
-                    @"preserve_data": @{@"type": @"boolean", @"description": @"Snapshot and preserve sandbox DataContainer across downgrade (default true)."},
-                    @"wait_for_install": @{@"type": @"boolean", @"description": @"Wait until the downgraded build finishes installing (default true)."},
-                    @"timeout": @{@"type": @"number", @"description": @"Timeout in seconds (default 150, max 300)."}
-                }
-            }
-        },
-        @{
             @"name": @"appstore_auto_rollback_diff",
             @"description": @"Autonomous version vulnerability hunter & security-hardening diff pipeline: profiles the currently installed (or latest) version of an App Store app, downgrades to a historical version (default 'previous' / N-1) via MuffinStore appExtVrsId injection, and diffs both binaries for newly added anti-fraud/RASP SDKs (Promon, iXGuard, PerimeterX, Akamai BMP, DataDome, ThreatMetrix, Sardine, Forter), inline SVC #0x80 syscalls, linked frameworks, and SSL pinning.",
             @"inputSchema": @{
@@ -5498,6 +5670,31 @@ static NSString *MCPLogId(id reqId) {
         }
     ];
 
+    NSMutableArray *mergedTools = [tools mutableCopy];
+    NSMutableSet<NSString *> *seenNames = [NSMutableSet setWithCapacity:mergedTools.count + 24];
+    for (NSDictionary *existing in mergedTools) {
+        NSString *n = existing[@"name"];
+        if ([n isKindOfClass:[NSString class]] && n.length > 0) [seenNames addObject:n];
+    }
+    NSArray<NSArray<NSDictionary *> *> *v3ToolGroups = @[
+        [MCPAppStoreHybrid toolDefinitions] ?: @[],
+        [MCPObserveEngine toolDefinitions] ?: @[],
+        [MCPActionEngine toolDefinitions] ?: @[],
+        [MCPAlertWatcher toolDefinitions] ?: @[],
+        [MCPNotificationWatcher toolDefinitions] ?: @[],
+        [MCPAppSnapshot toolDefinitions] ?: @[]
+    ];
+    for (NSArray<NSDictionary *> *group in v3ToolGroups) {
+        for (NSDictionary *def in group) {
+            NSString *n = def[@"name"];
+            if ([n isKindOfClass:[NSString class]] && n.length > 0 && ![seenNames containsObject:n]) {
+                [seenNames addObject:n];
+                [mergedTools addObject:def];
+            }
+        }
+    }
+    tools = mergedTools;
+
     NSString *requestedTier = [params[@"tier"] isKindOfClass:[NSString class]] ? [params[@"tier"] lowercaseString] : IOSMCPConfiguredToolsTier();
     if ([requestedTier isEqualToString:@"core"] ||
         [requestedTier isEqualToString:@"advanced"] ||
@@ -5515,10 +5712,11 @@ static NSString *MCPLogId(id reqId) {
         tools = filtered;
     }
 
+    NSArray *annotatedTools = [MCPToolRegistry annotatedToolDefinitionsFromRaw:tools];
     return @{
         @"jsonrpc": @"2.0",
         @"id": reqId ?: [NSNull null],
-        @"result": @{@"tools": tools}
+        @"result": @{@"tools": annotatedTools ?: tools}
     };
 }
 
@@ -5546,12 +5744,69 @@ static NSString *MCPLogId(id reqId) {
         return [self mcpError:reqId code:-32602 message:@"Missing tool name"];
     }
 
-    NSDictionary *lockGuardResponse = [self lockedScreenGuardResponseForTool:toolName reqId:reqId];
+    NSDictionary *lockGuardResponse = [self lockedScreenGuardResponseForTool:toolName reqId:reqId args:args];
     if (lockGuardResponse) {
         return lockGuardResponse;
     }
 
     toolName = MCPCanonicalToolName(toolName);
+
+    id progressToken = ([params[@"_meta"] isKindOfClass:[NSDictionary class]]) ? params[@"_meta"][@"progressToken"] : nil;
+    if (progressToken && progressToken != [NSNull null]) {
+        [[MCPEventBus sharedInstance] publishProgressToken:progressToken
+                                                  progress:0.0
+                                                     total:1.0
+                                                   message:[NSString stringWithFormat:@"starting %@", toolName]];
+    }
+
+    BOOL hasCompactBool = [args[@"compact"] isKindOfClass:[NSNumber class]];
+    BOOL compactFlag = hasCompactBool ? [args[@"compact"] boolValue] : NO;
+    NSArray<NSString *> *fieldsFilter = nil;
+    if ([args[@"fields"] isKindOfClass:[NSArray class]]) {
+        NSMutableArray<NSString *> *cleanFields = [NSMutableArray array];
+        for (id item in (NSArray *)args[@"fields"]) {
+            if ([item isKindOfClass:[NSString class]] && [(NSString *)item length] > 0) {
+                [cleanFields addObject:item];
+            }
+        }
+        if (cleanFields.count > 0) fieldsFilter = cleanFields;
+    }
+
+    NSDictionary *(^finalizeResponse)(NSDictionary *) = ^NSDictionary *(NSDictionary *resp) {
+        if (progressToken && progressToken != [NSNull null]) {
+            [[MCPEventBus sharedInstance] publishProgressToken:progressToken
+                                                      progress:1.0
+                                                         total:1.0
+                                                       message:[NSString stringWithFormat:@"finished %@", toolName]];
+        }
+        if (!resp || (!compactFlag && !fieldsFilter.count)) return resp;
+        NSDictionary *resObj = [resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : nil;
+        if (!resObj || [resObj[@"isError"] boolValue]) return resp;
+        NSDictionary *sc = [resObj[@"structuredContent"] isKindOfClass:[NSDictionary class]] ? resObj[@"structuredContent"] : nil;
+        if (!sc) return resp;
+        id projected = [MCPToolRegistry projectResponseObject:sc compact:compactFlag fields:fieldsFilter];
+        if (![projected isKindOfClass:[NSDictionary class]]) return resp;
+        NSMutableDictionary *newResult = [resObj mutableCopy];
+        newResult[@"structuredContent"] = projected;
+        NSMutableArray *newContent = [NSMutableArray array];
+        BOOL replacedText = NO;
+        NSArray *origContent = [resObj[@"content"] isKindOfClass:[NSArray class]] ? resObj[@"content"] : @[];
+        for (id item in origContent) {
+            if (!replacedText && [item isKindOfClass:[NSDictionary class]] && [item[@"type"] isEqual:@"text"]) {
+                [newContent addObject:@{@"type": @"text", @"text": [self jsonTextForDictionary:(NSDictionary *)projected]}];
+                replacedText = YES;
+            } else {
+                [newContent addObject:item];
+            }
+        }
+        if (!replacedText) {
+            [newContent insertObject:@{@"type": @"text", @"text": [self jsonTextForDictionary:(NSDictionary *)projected]} atIndex:0];
+        }
+        newResult[@"content"] = newContent;
+        NSMutableDictionary *newResp = [resp mutableCopy];
+        newResp[@"result"] = newResult;
+        return newResp;
+    };
 
     // Button tools
     if ([toolName isEqualToString:@"press_volume_up"]) {
@@ -5599,7 +5854,7 @@ static NSString *MCPLogId(id reqId) {
     } else if ([toolName isEqualToString:@"kill_app"]) {
         return [self executeKillApp:reqId args:args];
     } else if ([toolName isEqualToString:@"list_apps"]) {
-        return [self executeListApps:reqId args:args];
+        return finalizeResponse([self executeListApps:reqId args:args]);
     } else if ([toolName isEqualToString:@"list_running_apps"]) {
         return [self executeListRunningApps:reqId];
     } else if ([toolName isEqualToString:@"get_frontmost_app"]) {
@@ -5752,17 +6007,45 @@ static NSString *MCPLogId(id reqId) {
     } else if ([toolName isEqualToString:@"get_syslog"]) {
         return [self executeGetSyslog:reqId args:args];
     } else if ([toolName isEqualToString:@"get_crash_logs"]) {
-        return [self executeGetCrashLogs:reqId args:args];
+        return finalizeResponse([self executeGetCrashLogs:reqId args:args]);
     } else if ([toolName isEqualToString:@"read_crash_log"]) {
         return [self executeReadCrashLog:reqId args:args];
     } else if ([toolName isEqualToString:@"appstore_search_and_versions"]) {
         return [self executeAppStoreSearchAndVersions:reqId args:args];
     } else if ([toolName isEqualToString:@"appstore_install"]) {
-        return [self executeAppStoreInstall:reqId args:args];
+        return finalizeResponse([self executeAppStoreInstall:reqId args:args]);
     } else if ([toolName isEqualToString:@"appstore_downgrade"]) {
-        return [self executeAppStoreDowngrade:reqId args:args];
+        return finalizeResponse([self executeAppStoreDowngrade:reqId args:args]);
     } else if ([toolName isEqualToString:@"appstore_auto_rollback_diff"]) {
-        return [self executeAppStoreAutoRollbackDiff:reqId args:args];
+        return finalizeResponse([self executeAppStoreAutoRollbackDiff:reqId args:args]);
+    } else if ([toolName isEqualToString:@"appstore_auth"]) {
+        return finalizeResponse([self executeAppStoreAuth:reqId args:args]);
+    } else if ([toolName isEqualToString:@"appstore_status"]) {
+        return finalizeResponse([self executeAppStoreStatus:reqId args:args]);
+    } else if ([toolName isEqualToString:@"appstore_cancel_downloads"]) {
+        return finalizeResponse([self executeAppStoreCancelDownloads:reqId args:args]);
+    } else if ([toolName isEqualToString:@"observe_screen"]) {
+        return finalizeResponse([self executeObserveScreen:reqId args:args]);
+    } else if ([toolName isEqualToString:@"tap_target"]) {
+        return finalizeResponse([self executeTapTarget:reqId args:args]);
+    } else if ([toolName isEqualToString:@"fill_target"]) {
+        return finalizeResponse([self executeFillTarget:reqId args:args]);
+    } else if ([toolName isEqualToString:@"batch_actions"]) {
+        return finalizeResponse([self executeBatchActions:reqId args:args]);
+    } else if ([toolName isEqualToString:@"wait_for_condition"]) {
+        return finalizeResponse([self executeWaitForCondition:reqId args:args]);
+    } else if ([toolName isEqualToString:@"handle_system_alert"]) {
+        return finalizeResponse([self executeHandleSystemAlert:reqId args:args]);
+    } else if ([toolName isEqualToString:@"auto_dismiss_popups"]) {
+        return finalizeResponse([self executeAutoDismissPopups:reqId args:args]);
+    } else if ([toolName isEqualToString:@"watch_notifications"]) {
+        return finalizeResponse([self executeWatchNotifications:reqId args:args]);
+    } else if ([toolName isEqualToString:@"get_notifications"]) {
+        return finalizeResponse([self executeGetNotifications:reqId args:args]);
+    } else if ([toolName isEqualToString:@"wait_for_otp"]) {
+        return finalizeResponse([self executeWaitForOTP:reqId args:args]);
+    } else if ([toolName isEqualToString:@"app_snapshot"]) {
+        return finalizeResponse([self executeAppSnapshot:reqId args:args]);
     } else if ([toolName isEqualToString:@"decrypt_app_ipa"]) {
         return [self executeDecryptAppIPA:reqId args:args];
     } else if ([toolName isEqualToString:@"decompile_function"]) {
@@ -5827,7 +6110,7 @@ static NSString *MCPLogId(id reqId) {
     } else if ([toolName isEqualToString:@"audit_fraud_surface"]) {
         return [self executeAuditFraudSurface:reqId args:args];
     } else if ([toolName isEqualToString:@"checkpoint_app_state"]) {
-        return [self executeCheckpointAppState:reqId args:args];
+        return finalizeResponse([self executeCheckpointAppState:reqId args:args]);
     } else if ([toolName isEqualToString:@"virtual_camera_and_mic_feed"]) {
         return [self executeVirtualCameraAndMicFeed:reqId args:args];
     } else if ([toolName isEqualToString:@"telephony_sms_otp_controller"]) {
@@ -5887,8 +6170,16 @@ static NSString *MCPLogId(id reqId) {
     return [self mcpError:reqId code:-32602 message:[NSString stringWithFormat:@"Unknown tool: %@", toolName]];
 }
 
-- (NSDictionary *)lockedScreenGuardResponseForTool:(NSString *)toolName reqId:(id)reqId {
-    if (MCPLockGuardToolAllowed(toolName)) {
+- (NSDictionary *)lockedScreenGuardResponseForTool:(NSString *)toolName reqId:(id)reqId args:(NSDictionary *)args {
+    NSString *canonical = MCPCanonicalToolName(toolName);
+    if (MCPLockGuardToolAllowed(canonical)) {
+        return nil;
+    }
+    if (([canonical isEqualToString:@"tap_target"] ||
+         [canonical isEqualToString:@"fill_target"] ||
+         [canonical isEqualToString:@"batch_actions"]) &&
+        [args[@"auto_wake"] respondsToSelector:@selector(boolValue)] &&
+        [args[@"auto_wake"] boolValue]) {
         return nil;
     }
 
@@ -6350,6 +6641,8 @@ static NSString *MCPLogId(id reqId) {
     BOOL ok = [[AppManager sharedInstance] launchApp:bundleId error:&err];
 
     if (ok) {
+        [[MCPEventBus sharedInstance] publishEvent:MCPEventTopicAppChanged
+                                           payload:@{@"bundle_id": bundleId ?: @"", @"event": @"launched"}];
         return [self mcpSuccess:reqId text:[NSString stringWithFormat:@"Launched %@ and confirmed it is frontmost", bundleId]];
     }
     return [self mcpSuccess:reqId text:[NSString stringWithFormat:@"Failed: %@", err ?: @"unknown"] isError:YES];
@@ -6648,7 +6941,12 @@ static NSString *MCPLogId(id reqId) {
 
 - (NSDictionary *)axFailureForRequest:(id)reqId kind:(NSString *)kind
                                 point:(NSDictionary *)queryPoint error:(NSString *)err debug:(BOOL)debug {
-    NSDictionary *frontmostInfo = [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
+    NSString *cachedMode = [[AccessibilityManager sharedInstance] cachedAXRuntimeMode];
+    BOOL skipSyncFrontmost = ([cachedMode isEqualToString:@"inactive"] ||
+                              !err.length ||
+                              [err.lowercaseString containsString:@"timeout"] ||
+                              [err.lowercaseString containsString:@"timed_out"]);
+    NSDictionary *frontmostInfo = skipSyncFrontmost ? nil : [[AccessibilityManager sharedInstance] frontmostApplicationInfo];
     NSDictionary *metadata = [frontmostInfo[@"metadata"] isKindOfClass:[NSDictionary class]] ? frontmostInfo[@"metadata"] : nil;
     NSDictionary *accessibilityState = [metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ? metadata[@"accessibilityState"] : nil;
     NSMutableDictionary *failurePayload = [NSMutableDictionary dictionary];
@@ -8464,7 +8762,7 @@ static BOOL MCPParseMemoryAddress(NSString *text, uint64_t *address) {
 
 - (NSDictionary *)executeAppStoreInstall:(id)reqId args:(NSDictionary *)args {
     NSString *err = nil;
-    NSDictionary *result = [[AppStoreManager sharedInstance] installAppWithArgs:args error:&err];
+    NSDictionary *result = [[MCPAppStoreHybrid sharedInstance] handleAppStoreInstall:args error:&err];
     if (!result) {
         return [self mcpSuccess:reqId text:(err ?: @"appstore_install failed") isError:YES];
     }
@@ -8473,9 +8771,165 @@ static BOOL MCPParseMemoryAddress(NSString *text, uint64_t *address) {
 
 - (NSDictionary *)executeAppStoreDowngrade:(id)reqId args:(NSDictionary *)args {
     NSString *err = nil;
-    NSDictionary *result = [[AppStoreManager sharedInstance] downgradeAppWithArgs:args error:&err];
+    NSDictionary *result = [[MCPAppStoreHybrid sharedInstance] handleAppStoreDowngrade:args error:&err];
     if (!result) {
         return [self mcpSuccess:reqId text:(err ?: @"appstore_downgrade failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeAppStoreAuth:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPAppStoreHybrid sharedInstance] handleAppStoreAuth:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"appstore_auth failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeAppStoreStatus:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPAppStoreHybrid sharedInstance] handleAppStoreStatus:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"appstore_status failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeAppStoreCancelDownloads:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPAppStoreHybrid sharedInstance] handleAppStoreCancelDownloads:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"appstore_cancel_downloads failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeObserveScreen:(id)reqId args:(NSDictionary *)args {
+    NSData *jpeg = nil;
+    NSString *err = nil;
+    NSDictionary *result = [[MCPObserveEngine sharedInstance] observeScreenWithArgs:args outJPEGData:&jpeg error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"observe_screen failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId
+                       text:[self jsonTextForDictionary:result]
+          structuredContent:result
+                  imageData:jpeg
+                   mimeType:@"image/jpeg"
+                    isError:NO];
+}
+
+- (NSDictionary *)executeTapTarget:(id)reqId args:(NSDictionary *)args {
+    NSData *jpeg = nil;
+    NSString *err = nil;
+    NSDictionary *result = [[MCPActionEngine sharedInstance] tapTargetWithArgs:args outJPEGData:&jpeg error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"tap_target failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId
+                       text:[self jsonTextForDictionary:result]
+          structuredContent:result
+                  imageData:jpeg
+                   mimeType:@"image/jpeg"
+                    isError:NO];
+}
+
+- (NSDictionary *)executeFillTarget:(id)reqId args:(NSDictionary *)args {
+    NSData *jpeg = nil;
+    NSString *err = nil;
+    NSDictionary *result = [[MCPActionEngine sharedInstance] fillTargetWithArgs:args outJPEGData:&jpeg error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"fill_target failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId
+                       text:[self jsonTextForDictionary:result]
+          structuredContent:result
+                  imageData:jpeg
+                   mimeType:@"image/jpeg"
+                    isError:NO];
+}
+
+- (NSDictionary *)executeBatchActions:(id)reqId args:(NSDictionary *)args {
+    NSData *jpeg = nil;
+    NSString *err = nil;
+    NSDictionary *result = [[MCPActionEngine sharedInstance] batchActionsWithArgs:args outJPEGData:&jpeg error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"batch_actions failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId
+                       text:[self jsonTextForDictionary:result]
+          structuredContent:result
+                  imageData:jpeg
+                   mimeType:@"image/jpeg"
+                    isError:NO];
+}
+
+- (NSDictionary *)executeWaitForCondition:(id)reqId args:(NSDictionary *)args {
+    NSData *jpeg = nil;
+    NSString *err = nil;
+    NSDictionary *result = [[MCPActionEngine sharedInstance] waitForConditionWithArgs:args outJPEGData:&jpeg error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"wait_for_condition failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId
+                       text:[self jsonTextForDictionary:result]
+          structuredContent:result
+                  imageData:jpeg
+                   mimeType:@"image/jpeg"
+                    isError:NO];
+}
+
+- (NSDictionary *)executeHandleSystemAlert:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPAlertWatcher sharedInstance] handleSystemAlertWithArgs:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"handle_system_alert failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeAutoDismissPopups:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPAlertWatcher sharedInstance] autoDismissPopupsWithArgs:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"auto_dismiss_popups failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeWatchNotifications:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPNotificationWatcher sharedInstance] watchNotificationsWithArgs:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"watch_notifications failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeGetNotifications:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPNotificationWatcher sharedInstance] getNotificationsWithArgs:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"get_notifications failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeWaitForOTP:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPNotificationWatcher sharedInstance] waitForOTPWithArgs:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"wait_for_otp failed") isError:YES];
+    }
+    return [self mcpSuccess:reqId structuredContent:result];
+}
+
+- (NSDictionary *)executeAppSnapshot:(id)reqId args:(NSDictionary *)args {
+    NSString *err = nil;
+    NSDictionary *result = [[MCPAppSnapshot sharedInstance] handleAppSnapshotWithArgs:args error:&err];
+    if (!result) {
+        return [self mcpSuccess:reqId text:(err ?: @"app_snapshot failed") isError:YES];
     }
     return [self mcpSuccess:reqId structuredContent:result];
 }
@@ -9242,8 +9696,21 @@ static BOOL MCPParseMemoryAddress(NSString *text, uint64_t *address) {
 }
 
 - (NSDictionary *)mcpSuccess:(id)reqId text:(NSString *)text structuredContent:(NSDictionary *)structuredContent isError:(BOOL)isError {
+    return [self mcpSuccess:reqId text:text structuredContent:structuredContent imageData:nil mimeType:nil isError:isError];
+}
+
+- (NSDictionary *)mcpSuccess:(id)reqId text:(NSString *)text structuredContent:(NSDictionary *)structuredContent imageData:(NSData *)imageData mimeType:(NSString *)mimeType isError:(BOOL)isError {
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
-    result[@"content"] = @[@{@"type": @"text", @"text": text ?: @""}];
+    NSMutableArray *content = [NSMutableArray array];
+    [content addObject:@{@"type": @"text", @"text": text ?: @""}];
+    if ([imageData isKindOfClass:[NSData class]] && imageData.length > 0) {
+        [content addObject:@{
+            @"type": @"image",
+            @"data": [imageData base64EncodedStringWithOptions:0] ?: @"",
+            @"mimeType": mimeType.length ? mimeType : @"image/jpeg"
+        }];
+    }
+    result[@"content"] = content;
     if ([structuredContent isKindOfClass:[NSDictionary class]]) {
         result[@"structuredContent"] = structuredContent;
     }

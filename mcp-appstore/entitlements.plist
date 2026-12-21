@@ -14,9 +14,59 @@
 	<true/>
 	<key>com.apple.private.appstored</key>
 	<true/>
+	<key>com.apple.appstored.install-apps</key>
+	<true/>
+	<key>com.apple.appstored.private</key>
+	<true/>
 	<key>com.apple.private.storekit</key>
 	<true/>
 	<key>com.apple.private.octanesupport</key>
+	<true/>
+	<key>com.apple.private.applemediaservices</key>
+	<true/>
+	<key>com.apple.private.accounts.allaccounts</key>
+	<true/>
+	<key>com.apple.accounts.appleaccount.fullaccess</key>
+	<true/>
+	<key>com.apple.private.coreservices.canmaplsdatabase</key>
+	<true/>
+	<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key>
+	<true/>
+	<key>com.apple.private.uninstall.deletion</key>
+	<true/>
+	<key>com.apple.private.security.container-manager</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppBundles</key>
+	<true/>
+	<key>com.apple.private.security.storage.MobileDocuments</key>
+	<true/>
+	<key>com.apple.private.security.storage-exempt.heritable</key>
+	<true/>
+	<key>com.apple.private.MobileContainerManager.allowed</key>
+	<true/>
+	<key>com.apple.private.mobileinstall.allowedSPI</key>
+	<array>
+		<string>Lookup</string>
+		<string>UninstallForLaunchServices</string>
+		<string>InstallForLaunchServices</string>
+		<string>SetCapabilities</string>
+	</array>
+	<key>com.apple.private.appinstallcoordinator.allowedClients</key>
+	<array>
+		<string>com.apple.AppStore</string>
+		<string>com.apple.appstored</string>
+		<string>com.apple.itunesstored</string>
+		<string>com.apple.MobileInstallation</string>
+		<string>com.apple.springboard</string>
+		<string>com.witchan.mcp-appstore</string>
+	</array>
+	<key>com.apple.private.InstallCoordination.allowed</key>
+	<true/>
+	<key>com.apple.private.FairPlayIOKitUserClient.access</key>
+	<true/>
+	<key>fairplay-client</key>
+	<true/>
+	<key>adi-client</key>
 	<true/>
 	<key>com.apple.private.tcc.allow</key>
 	<array>
@@ -26,13 +76,23 @@
 	<array>
 		<string>AppleKeyStoreUserClient</string>
 	</array>
-	<key>com.apple.private.MobileContainerManager.allowed</key>
-	<true/>
-	<key>com.apple.private.mobileinstall.allowedSPI</key>
+	<key>com.apple.security.exception.mach-lookup.global-name</key>
 	<array>
-		<string>Lookup</string>
-		<string>UninstallForLaunchServices</string>
-		<string>InstallForLaunchServices</string>
+		<string>com.apple.appstored.xpc</string>
+		<string>com.apple.appstored.xpc.storequeue</string>
+		<string>com.apple.itunesstored.xpc</string>
+		<string>com.apple.installcoordinationd</string>
+		<string>com.apple.accountsd.accountmanager</string>
+		<string>com.apple.amsaccountsd</string>
+		<string>com.apple.apsd</string>
+		<string>com.apple.lsd.mapdb</string>
+		<string>com.apple.lsd.modifydb</string>
+		<string>com.apple.fairplayd.versioned</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.witchan.ios-mcp.appstore</string>
+		<string>com.witchan.mcp-appstore</string>
 	</array>
 </dict>
 </plist>

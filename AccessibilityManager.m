@@ -8,6 +8,7 @@
 #import "MCPUIElementsFacade.h"
 #import "SpringBoardPrivate.h"
 #import "AXPrivate.h"
+#import "src/MCPTime.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -17,6 +18,37 @@
 #import <unistd.h>
 
 extern char **environ;
+
+static const NSUInteger kMCPAXDefaultTimeoutMs = 3500;
+static const NSUInteger kMCPAXMinTimeoutMs = 200;
+static const NSUInteger kMCPAXMaxTimeoutMs = 15000;
+static const uint32_t kMCPAXInactiveCacheTTLMs = 2500;
+static const NSInteger kMCPAXMaxInFlightQueries = 2;
+
+/// ARC-managed box shared between caller and AX worker queue.
+/// Prevents any dangling stack pointer or __block race when caller returns on deadline expiry.
+@interface MCPAXCallBox : NSObject
+@property (nonatomic, strong, readonly) dispatch_semaphore_t semaphore;
+@property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, copy, nullable) NSDictionary *payload;
+@property (nonatomic, copy, nullable) NSString *errorMessage;
+@property (nonatomic, copy, nullable) NSString *axStatus;
+@property (nonatomic, copy, nullable) NSString *axRuntimeMode;
+@property (nonatomic, copy, nullable) NSDictionary *frontmostContext;
+@property (nonatomic, copy, nullable) NSDictionary *accessibilityState;
+@property (nonatomic, assign) BOOL usedBootstrap;
+@end
+
+@implementation MCPAXCallBox
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _semaphore = dispatch_semaphore_create(0);
+    }
+    return self;
+}
+@end
 
 @interface MCPAXUIClientDelegateBridge : NSObject
 @property (atomic, assign) BOOL uiServerReady;
@@ -110,6 +142,28 @@ static id MCPMsgSendObject(id target, SEL selector) {
     return ((id (*)(id, SEL))objc_msgSend)(target, selector);
 }
 
+static NSUInteger MCPAXClampTimeoutMs(NSUInteger requestedMs) {
+    if (requestedMs == 0) return kMCPAXDefaultTimeoutMs;
+    if (requestedMs < kMCPAXMinTimeoutMs) return kMCPAXMinTimeoutMs;
+    if (requestedMs > kMCPAXMaxTimeoutMs) return kMCPAXMaxTimeoutMs;
+    return requestedMs;
+}
+
+static BOOL MCPAXContextLooksInactive(MCPAXQueryContext *context, NSString * _Nullable *outMode, NSDictionary * _Nullable *outState) {
+    NSDictionary *state = [context.metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]]
+        ? context.metadata[@"accessibilityState"]
+        : nil;
+    NSString *mode = [state[@"axRuntimeMode"] isKindOfClass:[NSString class]] ? state[@"axRuntimeMode"] : nil;
+    NSNumber *runtimeLikelyActive = [state[@"runtimeLikelyActive"] respondsToSelector:@selector(boolValue)]
+        ? state[@"runtimeLikelyActive"]
+        : nil;
+    if (outMode) *outMode = mode;
+    if (outState) *outState = state;
+    if ([mode isEqualToString:@"inactive"]) return YES;
+    if (runtimeLikelyActive && !runtimeLikelyActive.boolValue) return YES;
+    return NO;
+}
+
 #define AX_LOG(fmt, ...) do { \
     if ([MCPLogger isDebugLoggingEnabled]) { \
         NSString *_iosmcp_log = [NSString stringWithFormat:(@"[AX] " fmt), ##__VA_ARGS__]; \
@@ -119,7 +173,8 @@ static id MCPMsgSendObject(id target, SEL selector) {
 } while (0)
 static const BOOL MCPEnableAXParameterizedHitTest = YES;
 static const BOOL MCPEnableAXUIClientBootstrap = YES;
-#pragma mark - Geometry Helpers
+
+#pragma mark - Runtime Resolution Helpers
 
 static BOOL MCPAXProcessHasLoadedImageToken(NSString *token) {
     if (token.length == 0) return NO;
@@ -238,13 +293,6 @@ static void *MCPAXDlopenFirstAvailable(const char **paths, size_t count) {
     for (size_t index = 0; index < count; index++) {
         const char *path = paths[index];
         if (!path || path[0] == '\0') continue;
-        /*
-         On iOS 14 many private/public frameworks only exist as dyld shared
-         cache images.  Their canonical install-name paths are valid for
-         dlopen(), but access(2) can still report ENOENT because no standalone
-         file is present on the filesystem.  Do not pre-filter with access()
-         here; let dyld decide whether the install-name can be loaded.
-         */
         void *handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
         if (handle) return handle;
     }
@@ -678,6 +726,13 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
 
 @implementation AccessibilityManager {
     dispatch_queue_t _axQueue;
+    dispatch_queue_t _axQueryQueue;
+    NSObject *_axStateLock;
+    NSInteger _inFlightQueries;
+    NSString *_cachedAXRuntimeMode;
+    uint64_t _cachedInactiveUntilNS;
+    NSDictionary *_cachedFrontmostContext;
+    NSDictionary *_cachedAccessibilityState;
     MCPAXAttributeBridge *_axAttributeBridge;
     MCPAXNodeSource *_axNodeSource;
     MCPAXRemoteContextResolver *_contextResolver;
@@ -698,6 +753,9 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
     self = [super init];
     if (self) {
         _axQueue = dispatch_queue_create("com.witchan.ios-mcp.ax", DISPATCH_QUEUE_SERIAL);
+        _axQueryQueue = dispatch_queue_create("com.witchan.ios-mcp.ax.query", DISPATCH_QUEUE_CONCURRENT);
+        _axStateLock = [NSObject new];
+        _cachedAXRuntimeMode = @"unknown";
         _axAttributeBridge = [MCPAXAttributeBridge new];
         _axNodeSource = [[MCPAXNodeSource alloc] initWithAttributeBridge:_axAttributeBridge];
         _contextResolver = [MCPAXRemoteContextResolver new];
@@ -722,12 +780,25 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                 return element;
             }
 
+            NSString *mode = nil;
+            NSDictionary *state = nil;
+            if (MCPAXContextLooksInactive(context, &mode, &state)) {
+                [self recordRuntimeMode:(mode ?: @"inactive")
+                       frontmostContext:[context dictionaryRepresentation]
+                     accessibilityState:state
+                               inactive:YES];
+                if (error) {
+                    *error = directError ?: @"AX runtime inactive; skipping blocking bootstrap retries";
+                }
+                return nil;
+            }
+
             if (MCPEnableAXUIClientBootstrap &&
                 [self shouldAttemptAXUIClientBootstrapForContext:context]) {
                 NSDictionary *bootstrapResult = [self activateVoiceOverRuntimeForContext:context
                                                                                   reason:@"hit_test_retry"];
                 if ([bootstrapResult[@"ok"] boolValue]) {
-                    NSArray<NSNumber *> *retryDelays = @[@0.15, @0.45, @0.9, @1.5];
+                    NSArray<NSNumber *> *retryDelays = @[@0.15, @0.35];
                     NSMutableArray<NSString *> *retryErrors = [NSMutableArray array];
                     NSUInteger attemptIndex = 0;
                     for (NSNumber *delayNumber in retryDelays) {
@@ -783,6 +854,36 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
     return self;
 }
 
+- (NSString *)cachedAXRuntimeMode {
+    @synchronized (_axStateLock) {
+        return _cachedAXRuntimeMode ?: @"unknown";
+    }
+}
+
+- (void)recordRuntimeMode:(nullable NSString *)mode
+         frontmostContext:(nullable NSDictionary *)frontmostContext
+       accessibilityState:(nullable NSDictionary *)accessibilityState
+                 inactive:(BOOL)inactive {
+    @synchronized (_axStateLock) {
+        if (mode.length > 0) {
+            _cachedAXRuntimeMode = [mode copy];
+        } else if (inactive) {
+            _cachedAXRuntimeMode = @"inactive";
+        }
+        if (frontmostContext.count > 0) {
+            _cachedFrontmostContext = [frontmostContext copy];
+        }
+        if (accessibilityState.count > 0) {
+            _cachedAccessibilityState = [accessibilityState copy];
+        }
+        if (inactive) {
+            _cachedInactiveUntilNS = MCPAfterMS(kMCPAXInactiveCacheTTLMs);
+        } else {
+            _cachedInactiveUntilNS = 0;
+        }
+    }
+}
+
 - (BOOL)shouldAttemptAXUIClientBootstrapForContext:(MCPAXQueryContext *)context {
     if (!MCPEnableAXUIClientBootstrap || !context) return NO;
     NSDictionary *state = [context.metadata[@"accessibilityState"] isKindOfClass:[NSDictionary class]] ?
@@ -825,7 +926,6 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
     }
     return NO;
 }
-
 
 - (NSDictionary *)activateVoiceOverRuntimeForContext:(MCPAXQueryContext *)context
                                               reason:(NSString *)reason {
@@ -903,7 +1003,7 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                                    error:error];
 }
 
-#pragma mark - Get UI Elements
+#pragma mark - Get UI Elements (Bounded Deadline)
 
 - (NSDictionary * _Nullable)compactPayloadForContext:(MCPAXQueryContext *)context
                                          maxElements:(NSInteger)maxElements
@@ -941,18 +1041,146 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
     return mutablePayload;
 }
 
-- (void)getCompactUIElementsWithMaxElements:(NSInteger)maxElements
-                                visibleOnly:(BOOL)visibleOnly
-                              clickableOnly:(BOOL)clickableOnly
-                                 completion:(void (^)(NSDictionary *, NSString *))completion {
-    if (maxElements <= 0) maxElements = 2000;
+- (NSDictionary *)getUIElementsWithOptions:(nullable NSDictionary *)options
+                                 timeoutMs:(NSUInteger)timeoutMs {
+    uint64_t startNS = MCPNow();
+    NSUInteger effectiveTimeoutMs = MCPAXClampTimeoutMs(timeoutMs);
+    uint64_t deadline = MCPDeadlineNS(startNS, (uint32_t)effectiveTimeoutMs);
 
-    dispatch_async(_axQueue, ^{
+    NSInteger maxElements = 2000;
+    if ([options[@"limit"] respondsToSelector:@selector(integerValue)] && [options[@"limit"] integerValue] > 0) {
+        maxElements = [options[@"limit"] integerValue];
+    } else if ([options[@"max_elements"] respondsToSelector:@selector(integerValue)] && [options[@"max_elements"] integerValue] > 0) {
+        maxElements = [options[@"max_elements"] integerValue];
+    }
+    BOOL visibleOnly = options[@"visible_only"] ? [options[@"visible_only"] boolValue] : YES;
+    BOOL clickableOnly = options[@"clickable_only"] ? [options[@"clickable_only"] boolValue] : NO;
+    BOOL forceBootstrap = options[@"force_bootstrap"] ? [options[@"force_bootstrap"] boolValue] : NO;
+    BOOL forceRefresh = options[@"force_refresh"] ? [options[@"force_refresh"] boolValue] : NO;
+    BOOL includeFrontmost = options[@"include_frontmost"] ? [options[@"include_frontmost"] boolValue] : YES;
+
+    // Fast path: if AX runtime was recently verified inactive, short-circuit in <1ms without
+    // touching the main thread or spawning IPC probes.
+    if (!forceBootstrap && !forceRefresh) {
+        NSDictionary *cachedCtx = nil;
+        NSDictionary *cachedState = nil;
+        BOOL hitInactiveCache = NO;
+        @synchronized (_axStateLock) {
+            if ([_cachedAXRuntimeMode isEqualToString:@"inactive"] && startNS < _cachedInactiveUntilNS) {
+                hitInactiveCache = YES;
+                cachedCtx = _cachedFrontmostContext;
+                cachedState = _cachedAccessibilityState;
+            }
+        }
+        if (hitInactiveCache) {
+            double elapsedMs = (MCPNow() - startNS) / 1000000.0;
+            NSMutableDictionary *out = [@{
+                @"ok": @NO,
+                @"ax_status": @"inactive",
+                @"axRuntimeMode": @"inactive",
+                @"cached_inactive": @YES,
+                @"elements": @[],
+                @"count": @0,
+                @"elapsed_ms": @(round(elapsedMs * 100.0) / 100.0),
+                @"timeout_ms": @(effectiveTimeoutMs),
+                @"error": @"AX runtime inactive (cached fast-path); use OCR fallback"
+            } mutableCopy];
+            if (includeFrontmost && cachedCtx.count > 0) out[@"frontmostContext"] = cachedCtx;
+            if (cachedState.count > 0) out[@"accessibilityState"] = cachedState;
+            return out;
+        }
+    }
+
+    // Concurrency bound so a wedged remote AX IPC thread cannot pile up unbounded worker threads.
+    BOOL slotAcquired = NO;
+    @synchronized (_axStateLock) {
+        if (_inFlightQueries < kMCPAXMaxInFlightQueries) {
+            _inFlightQueries++;
+            slotAcquired = YES;
+        }
+    }
+    if (!slotAcquired) {
+        double elapsedMs = (MCPNow() - startNS) / 1000000.0;
+        return @{
+            @"ok": @NO,
+            @"ax_status": @"timed_out",
+            @"timed_out": @YES,
+            @"elements": @[],
+            @"count": @0,
+            @"elapsed_ms": @(round(elapsedMs * 100.0) / 100.0),
+            @"timeout_ms": @(effectiveTimeoutMs),
+            @"axRuntimeMode": [self cachedAXRuntimeMode],
+            @"error": @"AX worker saturated by an in-flight IPC query; returning fast for OCR fallback"
+        };
+    }
+
+    MCPAXCallBox *box = [MCPAXCallBox new];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_axQueryQueue, ^{
+        __strong typeof(weakSelf) self = weakSelf;
         @try {
+            if (!self) {
+                @synchronized (box) {
+                    box.axStatus = @"error";
+                    box.errorMessage = @"AccessibilityManager unavailable";
+                    box.finished = YES;
+                }
+                return;
+            }
+
+            @synchronized (box) {
+                if (box.cancelled || MCPNow() >= deadline) {
+                    box.axStatus = @"timed_out";
+                    box.errorMessage = @"AX query cancelled before start";
+                    box.finished = YES;
+                    return;
+                }
+            }
+
             MCPAXQueryContext *context = [self->_contextResolver frontmostContext];
             if (!context || context.pid <= 0) {
-                if (completion) completion(nil, @"No frontmost application context available");
+                @synchronized (box) {
+                    box.axStatus = @"error";
+                    box.errorMessage = @"No frontmost application context available";
+                    box.finished = YES;
+                }
                 return;
+            }
+
+            NSString *runtimeMode = nil;
+            NSDictionary *axState = nil;
+            BOOL isInactive = MCPAXContextLooksInactive(context, &runtimeMode, &axState);
+            NSDictionary *ctxDict = [context dictionaryRepresentation];
+            [self recordRuntimeMode:runtimeMode
+                   frontmostContext:ctxDict
+                 accessibilityState:axState
+                           inactive:isInactive];
+
+            // CRITICAL FIX for the 47.2s cold spike:
+            // When AX runtime is inactive and caller did not explicitly request bootstrap,
+            // DO NOT run the 5x retry + main-thread 35-point hit-test crawl storm.
+            if (isInactive && !forceBootstrap) {
+                @synchronized (box) {
+                    box.axStatus = @"inactive";
+                    box.axRuntimeMode = runtimeMode ?: @"inactive";
+                    box.frontmostContext = ctxDict;
+                    box.accessibilityState = axState;
+                    box.errorMessage = @"AX runtime inactive; skipped blocking crawl retries";
+                    box.finished = YES;
+                }
+                return;
+            }
+
+            @synchronized (box) {
+                if (box.cancelled || MCPNow() >= deadline) {
+                    box.axStatus = @"timed_out";
+                    box.axRuntimeMode = runtimeMode ?: @"unknown";
+                    box.frontmostContext = ctxDict;
+                    box.accessibilityState = axState;
+                    box.errorMessage = @"AX query deadline reached after context resolution";
+                    box.finished = YES;
+                    return;
+                }
             }
 
             NSString *compactError = nil;
@@ -962,29 +1190,54 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                                                      clickableOnly:clickableOnly
                                                              error:&compactError];
             if (payload) {
-                if (completion) completion(payload, nil);
+                NSArray *els = [payload[@"elements"] isKindOfClass:[NSArray class]] ? payload[@"elements"] : @[];
+                [self recordRuntimeMode:runtimeMode ?: @"active"
+                       frontmostContext:ctxDict
+                     accessibilityState:axState
+                               inactive:NO];
+                @synchronized (box) {
+                    box.payload = payload;
+                    box.axStatus = els.count > 0 ? @"ok" : @"empty";
+                    box.axRuntimeMode = runtimeMode ?: @"active";
+                    box.frontmostContext = ctxDict;
+                    box.accessibilityState = axState;
+                    box.finished = YES;
+                }
                 return;
             }
 
             NSDictionary *bootstrapResult = nil;
             BOOL attemptedBootstrap = NO;
-            if (MCPEnableAXUIClientBootstrap &&
+            if (forceBootstrap && MCPEnableAXUIClientBootstrap &&
                 [self shouldAttemptAXUIClientBootstrapForContext:context]) {
-                attemptedBootstrap = YES;
-                bootstrapResult = [self activateVoiceOverRuntimeForContext:context
-                                                                     reason:@"compact_ui_elements_retry"];
+                uint64_t remainingNS = MCPRemainingNS(MCPNow(), deadline);
+                if (remainingNS > 400 * NSEC_PER_MSEC) {
+                    attemptedBootstrap = YES;
+                    bootstrapResult = [self activateVoiceOverRuntimeForContext:context
+                                                                         reason:@"compact_ui_elements_retry"];
+                }
             }
 
-            NSArray<NSNumber *> *retryDelays = attemptedBootstrap ?
-                @[@0.15, @0.45, @0.9, @1.5] :
-                @[@0.15, @0.45];
+            // Strictly deadline-bounded retries (max 2 short attempts; never sleep past budget).
+            NSArray<NSNumber *> *retryDelays = @[@0.15, @0.35];
             NSMutableArray<NSString *> *retryErrors = [NSMutableArray array];
             NSUInteger attemptIndex = 0;
             for (NSNumber *delayNumber in retryDelays) {
+                @synchronized (box) {
+                    if (box.cancelled) break;
+                }
+                uint64_t remainingNS = MCPRemainingNS(MCPNow(), deadline);
+                if (remainingNS < 200 * NSEC_PER_MSEC) {
+                    break;
+                }
                 attemptIndex++;
-                NSTimeInterval retryDelay = delayNumber.doubleValue;
-                if (retryDelay > 0) {
-                    [NSThread sleepForTimeInterval:retryDelay];
+                uint64_t sleepNS = (uint64_t)(delayNumber.doubleValue * (double)NSEC_PER_SEC);
+                uint64_t cappedSleepNS = MIN(sleepNS, remainingNS / 2);
+                if (cappedSleepNS > 0) {
+                    usleep((useconds_t)(cappedSleepNS / 1000ULL));
+                }
+                @synchronized (box) {
+                    if (box.cancelled || MCPNow() >= deadline) break;
                 }
 
                 MCPAXQueryContext *refreshedContext = [self->_contextResolver frontmostContext];
@@ -1004,39 +1257,155 @@ static NSDictionary *MCPAXActivateCurrentProcessAXUIClientBootstrap(BOOL sendCur
                         mutablePayload[@"axRuntimeBootstrap"] = bootstrapResult;
                     }
                     mutablePayload[@"compactAXRetryAttempt"] = @(attemptIndex);
-                    mutablePayload[@"compactAXRetryDelay"] = @(retryDelay);
-                    if (completion) completion(mutablePayload, nil);
+                    NSArray *els = [mutablePayload[@"elements"] isKindOfClass:[NSArray class]] ? mutablePayload[@"elements"] : @[];
+                    [self recordRuntimeMode:runtimeMode ?: @"active"
+                           frontmostContext:[context dictionaryRepresentation]
+                         accessibilityState:axState
+                                   inactive:NO];
+                    @synchronized (box) {
+                        box.payload = mutablePayload;
+                        box.axStatus = els.count > 0 ? @"ok" : @"empty";
+                        box.axRuntimeMode = runtimeMode ?: @"active";
+                        box.frontmostContext = [context dictionaryRepresentation];
+                        box.accessibilityState = axState;
+                        box.usedBootstrap = attemptedBootstrap;
+                        box.finished = YES;
+                    }
                     return;
                 }
 
                 if (retryError.length > 0) {
-                    [retryErrors addObject:[NSString stringWithFormat:@"attempt%lu_after_%.2fs=%@",
+                    [retryErrors addObject:[NSString stringWithFormat:@"attempt%lu=%@",
                                             (unsigned long)attemptIndex,
-                                            retryDelay,
                                             retryError]];
                 }
             }
 
-            if ([bootstrapResult isKindOfClass:[NSDictionary class]]) {
-                NSString *bootstrapSummary = [bootstrapResult[@"ok"] boolValue] ?
-                    (bootstrapResult[@"why"] ?: @"activation attempted") :
-                    (bootstrapResult[@"error"] ?: @"activation did not report ready");
-                compactError = [NSString stringWithFormat:@"%@; bootstrap=%@; retries=%@",
-                                compactError ?: @"compact_ax_failed",
-                                bootstrapSummary,
-                                retryErrors.count > 0 ? [retryErrors componentsJoinedByString:@" | "] : @"no retry diagnostics"];
-            } else if (retryErrors.count > 0) {
+            if (retryErrors.count > 0) {
                 compactError = [NSString stringWithFormat:@"%@; retries=%@",
                                 compactError ?: @"compact_ax_failed",
                                 [retryErrors componentsJoinedByString:@" | "]];
             }
-
-            if (completion) completion(nil, compactError ?: @"No compact UI elements available");
+            @synchronized (box) {
+                box.axStatus = (MCPNow() >= deadline) ? @"timed_out" : (isInactive ? @"inactive" : @"empty");
+                box.axRuntimeMode = runtimeMode ?: @"unknown";
+                box.frontmostContext = ctxDict;
+                box.accessibilityState = axState;
+                box.errorMessage = compactError ?: @"No compact UI elements available";
+                box.usedBootstrap = attemptedBootstrap;
+                box.finished = YES;
+            }
         } @catch (NSException *exception) {
-            NSString *exceptionError = [NSString stringWithFormat:@"get_compact_ui_elements exception: %@: %@",
-                                        exception.name,
-                                        exception.reason ?: @"<no reason>"];
-            if (completion) completion(nil, exceptionError);
+            @synchronized (box) {
+                box.axStatus = @"error";
+                box.errorMessage = [NSString stringWithFormat:@"get_compact_ui_elements exception: %@: %@",
+                                    exception.name,
+                                    exception.reason ?: @"<no reason>"];
+                box.finished = YES;
+            }
+        } @finally {
+            if (self) {
+                @synchronized (self->_axStateLock) {
+                    if (self->_inFlightQueries > 0) {
+                        self->_inFlightQueries--;
+                    }
+                }
+            }
+            dispatch_semaphore_signal(box.semaphore);
+        }
+    });
+
+    BOOL completed = (dispatch_semaphore_wait(box.semaphore, MCPDispatchDeadline(deadline)) == 0);
+    double elapsedMs = (MCPNow() - startNS) / 1000000.0;
+
+    if (!completed) {
+        @synchronized (box) {
+            box.cancelled = YES;
+        }
+        return @{
+            @"ok": @NO,
+            @"ax_status": @"timed_out",
+            @"timed_out": @YES,
+            @"elements": @[],
+            @"count": @0,
+            @"elapsed_ms": @(round(elapsedMs * 100.0) / 100.0),
+            @"timeout_ms": @(effectiveTimeoutMs),
+            @"axRuntimeMode": [self cachedAXRuntimeMode],
+            @"error": [NSString stringWithFormat:@"AX query timed out after %lums", (unsigned long)effectiveTimeoutMs]
+        };
+    }
+
+    NSDictionary *payload = nil;
+    NSString *status = nil;
+    NSString *errMsg = nil;
+    NSString *mode = nil;
+    NSDictionary *ctxDict = nil;
+    NSDictionary *axState = nil;
+    @synchronized (box) {
+        payload = box.payload;
+        status = box.axStatus;
+        errMsg = box.errorMessage;
+        mode = box.axRuntimeMode;
+        ctxDict = box.frontmostContext;
+        axState = box.accessibilityState;
+    }
+
+    if (payload) {
+        NSMutableDictionary *out = [payload mutableCopy];
+        out[@"ok"] = @YES;
+        out[@"ax_status"] = status ?: @"ok";
+        out[@"elapsed_ms"] = @(round(elapsedMs * 100.0) / 100.0);
+        out[@"timeout_ms"] = @(effectiveTimeoutMs);
+        if (mode.length > 0 && !out[@"axRuntimeMode"]) out[@"axRuntimeMode"] = mode;
+        if (axState.count > 0 && !out[@"accessibilityState"]) out[@"accessibilityState"] = axState;
+        if (!includeFrontmost) [out removeObjectForKey:@"frontmostContext"];
+        return out;
+    }
+
+    NSMutableDictionary *fail = [@{
+        @"ok": @NO,
+        @"ax_status": status ?: @"error",
+        @"timed_out": @([status isEqualToString:@"timed_out"]),
+        @"elements": @[],
+        @"count": @0,
+        @"elapsed_ms": @(round(elapsedMs * 100.0) / 100.0),
+        @"timeout_ms": @(effectiveTimeoutMs),
+        @"error": errMsg ?: @"No compact UI elements available"
+    } mutableCopy];
+    if (mode.length > 0) fail[@"axRuntimeMode"] = mode;
+    if (includeFrontmost && ctxDict.count > 0) fail[@"frontmostContext"] = ctxDict;
+    if (axState.count > 0) fail[@"accessibilityState"] = axState;
+    return fail;
+}
+
+- (void)getCompactUIElementsWithMaxElements:(NSInteger)maxElements
+                                visibleOnly:(BOOL)visibleOnly
+                              clickableOnly:(BOOL)clickableOnly
+                                 completion:(void (^)(NSDictionary *, NSString *))completion {
+    [self getCompactUIElementsWithMaxElements:maxElements
+                                  visibleOnly:visibleOnly
+                                clickableOnly:clickableOnly
+                                    timeoutMs:kMCPAXDefaultTimeoutMs
+                                   completion:completion];
+}
+
+- (void)getCompactUIElementsWithMaxElements:(NSInteger)maxElements
+                                visibleOnly:(BOOL)visibleOnly
+                              clickableOnly:(BOOL)clickableOnly
+                                  timeoutMs:(NSUInteger)timeoutMs
+                                 completion:(void (^)(NSDictionary *, NSString *))completion {
+    if (maxElements <= 0) maxElements = 2000;
+    NSDictionary *options = @{
+        @"max_elements": @(maxElements),
+        @"visible_only": @(visibleOnly),
+        @"clickable_only": @(clickableOnly)
+    };
+    dispatch_async(_axQueue, ^{
+        NSDictionary *res = [self getUIElementsWithOptions:options timeoutMs:timeoutMs];
+        if ([res[@"ok"] boolValue]) {
+            if (completion) completion(res, nil);
+        } else {
+            if (completion) completion(nil, res[@"error"] ?: res[@"ax_status"] ?: @"No compact UI elements available");
         }
     });
 }

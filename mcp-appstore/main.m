@@ -1,75 +1,109 @@
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <CommonCrypto/CommonHMAC.h>
+#import <CommonCrypto/CommonKeyDerivation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
-#import <sys/stat.h>
-#include <errno.h>
 #import <dirent.h>
-#import <unistd.h>
-#import <stdio.h>
 #include <errno.h>
-#import <string.h>
-#import <stdlib.h>
+#import <fcntl.h>
 #include <math.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <unistd.h>
 #ifdef MCP_ROOTHIDE
 #include <roothide.h>
 #endif
 
-// Typed objc_msgSend wrappers for arm64 / arm64e strict ABI compliance
-static id MCPMsgSend0(id target, SEL sel) {
+#define MCP_AS_KEYCHAIN_SERVICE      @"com.witchan.ios-mcp.appstore.mz"
+#define MCP_AS_KEYCHAIN_ACCT_SESSION @"active_session"
+#define MCP_AS_KEYCHAIN_ACCT_WRAPKEY @"session_wrap_key"
+#define MCP_AS_SESSION_FILE_REL      @"/var/mobile/Library/ios-mcp/.mz_session.enc"
+#define MCP_AS_IPA_CACHE_REL         @"/var/mobile/Library/Caches/ios-mcp-work/ipa"
+#define MCP_AS_AUTH_URL_FAST         @"https://auth.itunes.apple.com/auth/v1/native/fast"
+#define MCP_AS_AUTH_URL_LEGACY       @"https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate"
+#define MCP_AS_BUY_URL               @"https://buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct"
+#define MCP_AS_DOWNLOAD_URL          @"https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct"
+#define MCP_AS_DEFAULT_UA            @"Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
+#define MCP_AS_DEFAULT_STALL_SEC     12.0
+#define MCP_AS_RESUME_WAIT_SEC       5.0
+
+// Strict arm64 / arm64e typed objc_msgSend helpers
+static id MCPMsg0(id target, SEL sel) {
     if (!target || !sel || ![target respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(target, sel);
 }
 
-static id MCPMsgSend1(id target, SEL sel, id a1) {
+static id MCPMsg1(id target, SEL sel, id a1) {
     if (!target || !sel || ![target respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL, id))objc_msgSend)(target, sel, a1);
 }
 
-static id MCPMsgSend2(id target, SEL sel, id a1, id a2) {
+static id MCPMsg2(id target, SEL sel, id a1, id a2) {
     if (!target || !sel || ![target respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL, id, id))objc_msgSend)(target, sel, a1, a2);
 }
 
-static void MCPMsgSendVoid0(id target, SEL sel) {
+static void MCPMsgVoid0(id target, SEL sel) {
     if (!target || !sel || ![target respondsToSelector:sel]) return;
     ((void (*)(id, SEL))objc_msgSend)(target, sel);
 }
 
-static void MCPMsgSendVoid1(id target, SEL sel, id a1) {
+static void MCPMsgVoid1(id target, SEL sel, id a1) {
     if (!target || !sel || ![target respondsToSelector:sel]) return;
     ((void (*)(id, SEL, id))objc_msgSend)(target, sel, a1);
 }
 
-static void MCPMsgSendVoid2(id target, SEL sel, id a1, id a2) {
+static void MCPMsgVoid2(id target, SEL sel, id a1, id a2) {
     if (!target || !sel || ![target respondsToSelector:sel]) return;
     ((void (*)(id, SEL, id, id))objc_msgSend)(target, sel, a1, a2);
 }
 
-static void MCPMsgSendVoidBool(id target, SEL sel, BOOL val) {
+static void MCPMsgVoidBool(id target, SEL sel, BOOL val) {
     if (!target || !sel || ![target respondsToSelector:sel]) return;
     ((void (*)(id, SEL, BOOL))objc_msgSend)(target, sel, val);
 }
 
-static BOOL MCPMsgSendBool0(id target, SEL sel) {
+static BOOL MCPMsgBool0(id target, SEL sel) {
     if (!target || !sel || ![target respondsToSelector:sel]) return NO;
     return ((BOOL (*)(id, SEL))objc_msgSend)(target, sel);
 }
 
-static BOOL MCPMsgSendBool2(id target, SEL sel, id a1, id a2) {
+static BOOL MCPMsgBool2(id target, SEL sel, id a1, id a2) {
     if (!target || !sel || ![target respondsToSelector:sel]) return NO;
     return ((BOOL (*)(id, SEL, id, id))objc_msgSend)(target, sel, a1, a2);
 }
 
-static double MCPMsgSendDouble0(id target, SEL sel) {
+static double MCPMsgDouble0(id target, SEL sel) {
     if (!target || !sel || ![target respondsToSelector:sel]) return 0.0;
     return ((double (*)(id, SEL))objc_msgSend)(target, sel);
 }
 
-static int64_t MCPMsgSendInt64(id target, SEL sel) {
+static int64_t MCPMsgInt64(id target, SEL sel) {
     if (!target || !sel || ![target respondsToSelector:sel]) return 0;
     return ((int64_t (*)(id, SEL))objc_msgSend)(target, sel);
+}
+
+static NSString *MCPResolveJBPathLocal(NSString *path) {
+    if (!path.length) return @"";
+#ifdef MCP_ROOTHIDE
+    if ([path rangeOfString:@"/.jbroot-"].location != NSNotFound) return path;
+    NSString *resolved = jbroot(path);
+    if (resolved.length) return resolved;
+#elif defined(MCP_ROOTLESS)
+    if ([path hasPrefix:@"/"] && ![path hasPrefix:@"/var/jb/"]) {
+        NSString *cand = [@"/var/jb" stringByAppendingString:path];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) return cand;
+    }
+#endif
+    return path;
 }
 
 static void MCPAppStoreLoadPrivateFrameworks(void) {
@@ -82,6 +116,8 @@ static void MCPAppStoreLoadPrivateFrameworks(void) {
             "/System/Library/PrivateFrameworks/StoreServices.framework/StoreServices",
             "/System/Library/PrivateFrameworks/AppStoreDaemon.framework/AppStoreDaemon",
             "/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices",
+            "/System/Library/PrivateFrameworks/StoreKitUI.framework/StoreKitUI",
+            "/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination",
             NULL
         };
         for (int i = 0; frameworks[i] != NULL; i++) {
@@ -90,35 +126,157 @@ static void MCPAppStoreLoadPrivateFrameworks(void) {
     });
 }
 
-// Switch effective UID between root (0) for container filesystem ops and mobile (501) for user XPC daemons
-static void MCPRunWithEffectiveUID(uid_t targetUID, dispatch_block_t block) {
-    if (![NSThread isMainThread]) {
-        @throw [NSException exceptionWithName:@"MCPIdentity" reason:@"Identity scope requires main thread" userInfo:nil];
+// Pump CFRunLoop while waiting on async Store/XPC callbacks so main-thread replies never deadlock.
+static BOOL MCPWaitForSemaphoreWithRunLoop(dispatch_semaphore_t sem, NSTimeInterval timeoutSec) {
+    if (!sem) return NO;
+    NSProcessInfo *clock = [NSProcessInfo processInfo];
+    NSTimeInterval deadline = clock.systemUptime + MAX(0.1, timeoutSec);
+    BOOL isMain = [NSThread isMainThread];
+
+    while (clock.systemUptime < deadline) {
+        if (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0) {
+            return YES;
+        }
+        NSTimeInterval left = deadline - clock.systemUptime;
+        if (left <= 0.0) break;
+        NSTimeInterval slice = MIN(0.1, left);
+        if (isMain) {
+            NSTimeInterval before = clock.systemUptime;
+            CFRunLoopRunResult rc = CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, true);
+            if (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0) {
+                return YES;
+            }
+            // Prevent tight spin when no sources are attached or RunLoop finishes early
+            if (rc == kCFRunLoopRunFinished || rc == kCFRunLoopRunStopped ||
+                (clock.systemUptime - before) < 0.002) {
+                usleep(10000);
+            }
+        } else {
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(slice * NSEC_PER_SEC))) == 0) {
+                return YES;
+            }
+        }
     }
+    return (dispatch_semaphore_wait(sem, DISPATCH_TIME_NOW) == 0);
+}
+
+// Run block under targetUID without throwing silent MCPIdentity crashes on UID 501 mobile ops.
+// Only requires root (uid 0) when switching into targetUID 0 from mobile 501.
+static BOOL MCPRunWithEffectiveUIDEx(uid_t targetUID, NSString **outError, dispatch_block_t block) {
+    if (outError) *outError = nil;
     uid_t origEUID = geteuid();
     gid_t origEGID = getegid();
-    @try {
-        BOOL valid = origEUID == targetUID;
-        if (!valid && getuid() == 0) {
-            if (targetUID == 501) valid = setegid(501) == 0 && seteuid(501) == 0;
-            else if (targetUID == 0) valid = seteuid(0) == 0 && setegid(0) == 0;
+
+    if (origEUID == targetUID) {
+        if (block) block();
+        return YES;
+    }
+
+    if (getuid() != 0) {
+        if (outError) {
+            *outError = [NSString stringWithFormat:@"root_required: operation needs UID %u but running as UID %u (invoke via mcp-root)",
+                         (unsigned int)targetUID, (unsigned int)getuid()];
         }
-        if (!valid || geteuid() != targetUID) {
-            @throw [NSException exceptionWithName:@"MCPIdentity" reason:@"Identity change failed" userInfo:nil];
+        return NO;
+    }
+
+    if (![NSThread isMainThread]) {
+        if (outError) *outError = @"identity_switch_requires_main_thread";
+        return NO;
+    }
+
+    BOOL switched = NO;
+    @try {
+        if (targetUID == 501) {
+            switched = (setegid(501) == 0 && seteuid(501) == 0);
+        } else if (targetUID == 0) {
+            switched = (seteuid(0) == 0 && setegid(0) == 0);
+        }
+        if (!switched || geteuid() != targetUID) {
+            if (outError) *outError = [NSString stringWithFormat:@"Failed to switch effective UID to %u", (unsigned int)targetUID];
+            return NO;
         }
         if (block) block();
+        return YES;
     } @finally {
         BOOL restored = YES;
-        if (origEUID == 0 && geteuid() != origEUID && seteuid(origEUID)) restored = NO;
-        if (getegid() != origEGID && setegid(origEGID)) restored = NO;
-        if (geteuid() != origEUID && seteuid(origEUID)) restored = NO;
+        if (origEUID == 0 && geteuid() != origEUID && seteuid(origEUID) != 0) restored = NO;
+        if (getegid() != origEGID && setegid(origEGID) != 0) restored = NO;
+        if (geteuid() != origEUID && seteuid(origEUID) != 0) restored = NO;
         if (!restored || geteuid() != origEUID || getegid() != origEGID) {
-            @throw [NSException exceptionWithName:@"MCPIdentity" reason:@"Identity restoration failed" userInfo:nil];
+            if (outError && !*outError) *outError = @"identity_restoration_failed";
         }
     }
 }
 
-#pragma mark - Synchronous HTTP JSON Helper
+static uint64_t MCPGenerateClientBuyId(void) {
+    uint64_t hi = (uint64_t)arc4random();
+    uint64_t lo = (uint64_t)arc4random();
+    uint64_t val = (hi << 32) | lo;
+    return val == 0 ? 1ULL : val;
+}
+
+static NSString *MCPDecodeStoreError(NSError *err) {
+    if (!err) return @"";
+    NSString *dom = err.domain ?: @"";
+    NSInteger code = err.code;
+    NSString *desc = err.localizedDescription ?: @"unknown error";
+    NSString *hint = nil;
+
+    if ([dom isEqualToString:@"ASDErrorDomain"]) {
+        if (code == 500 || code == 507 || code == 512) hint = @"purchase_failed_or_cancelled";
+        else if (code == 504 || code == 505) hint = @"auth_required_or_invalid_account";
+        else if (code == 510) hint = @"store_item_unavailable";
+        else if (code == 900 || code == 901) hint = @"job_already_exists_or_conflict";
+        else if (code == 909) hint = @"entitlement_missing_for_appstored";
+    } else if ([dom isEqualToString:@"AMSErrorDomain"]) {
+        if (code == 2 || code == 3) hint = @"ams_invalid_bag_or_parameter";
+        else if (code == 6 || code == 100 || code == 101) hint = @"ams_auth_required";
+        else if (code == 105) hint = @"ams_user_cancelled";
+        else if (code == 300 || code == 301 || code == 305) hint = @"ams_server_rejected_request";
+    } else if ([dom isEqualToString:@"SSErrorDomain"]) {
+        if (code == 16 || code == 100 || code == 109) hint = @"ss_auth_required";
+        else if (code == 110 || code == 118) hint = @"ss_network_failure";
+        else if (code == 121) hint = @"ss_duplicate_purchase";
+    } else if ([dom isEqualToString:@"IXErrorDomain"]) {
+        if (code == 29) hint = @"ix_coordinator_already_pending";
+        else if (code == 2 || code == 4) hint = @"ix_placeholder_or_install_failed";
+        else if (code == 13) hint = @"ix_entitlement_denied";
+    } else if ([dom isEqualToString:@"MIInstallerErrorDomain"]) {
+        if (code == 19 || [desc.lowercaseString containsString:@"downgrade"]) hint = @"mie_downgrade_blocked";
+    }
+
+    if (hint) {
+        return [NSString stringWithFormat:@"%@(%ld:%@) - %@", dom, (long)code, hint, desc];
+    }
+    return [NSString stringWithFormat:@"%@(%ld) - %@", dom, (long)code, desc];
+}
+
+static void MCPSetObjectIvarSafe(id obj, const char *ivarName, id value) {
+    if (!obj || !ivarName) return;
+    Ivar iv = class_getInstanceVariable([obj class], ivarName);
+    if (!iv) return;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (enc && enc[0] == '@') {
+        object_setIvar(obj, iv, value);
+    }
+}
+
+static NSString *MCPHexStringLocal(const uint8_t *bytes, size_t len) {
+    static const char kHex[] = "0123456789abcdef";
+    char *buf = malloc(len * 2 + 1);
+    if (!buf) return @"";
+    for (size_t i = 0; i < len; i++) {
+        buf[i * 2] = kHex[(bytes[i] >> 4) & 0x0F];
+        buf[i * 2 + 1] = kHex[bytes[i] & 0x0F];
+    }
+    buf[len * 2] = '\0';
+    NSString *out = [NSString stringWithUTF8String:buf] ?: @"";
+    free(buf);
+    return out;
+}
+
+#pragma mark - Synchronous HTTP JSON Helper (CFRunLoop-safe)
 
 static id MCPFetchJSONSynchronously(NSURLRequest *request,
                                     NSHTTPURLResponse **outResponse,
@@ -140,16 +298,13 @@ static id MCPFetchJSONSynchronously(NSURLRequest *request,
     NSURLSessionDataTask *task = [session dataTaskWithRequest:request
                                             completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         respData = data;
-        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-            httpResp = (NSHTTPURLResponse *)response;
-        }
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) httpResp = (NSHTTPURLResponse *)response;
         netErr = error;
         dispatch_semaphore_signal(sem);
     }];
     [task resume];
 
-    long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeoutSeconds + 1.0) * NSEC_PER_SEC)));
-    if (waited != 0) {
+    if (!MCPWaitForSemaphoreWithRunLoop(sem, timeoutSeconds + 1.0)) {
         [session invalidateAndCancel];
         if (outError) *outError = [NSString stringWithFormat:@"HTTP request timed out after %.1fs", timeoutSeconds];
         return nil;
@@ -164,7 +319,7 @@ static id MCPFetchJSONSynchronously(NSURLRequest *request,
         if (outError) *outError = [NSString stringWithFormat:@"HTTP status %ld", (long)httpResp.statusCode];
         return nil;
     }
-    if (!respData || respData.length == 0) {
+    if (!respData.length) {
         if (outError) *outError = @"Empty HTTP response body";
         return nil;
     }
@@ -172,17 +327,177 @@ static id MCPFetchJSONSynchronously(NSURLRequest *request,
     NSError *jsonErr = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:&jsonErr];
     if (!parsed) {
-        // Fallback: try property list (MZFinance / iTunes plist responses)
         parsed = [NSPropertyListSerialization propertyListWithData:respData options:NSPropertyListImmutable format:NULL error:NULL];
     }
     if (parsed && ![parsed isKindOfClass:NSDictionary.class] && ![parsed isKindOfClass:NSArray.class]) {
         if (outError) *outError = @"Expected an object or array";
         return nil;
     }
-    if (!parsed && outError) {
-        *outError = jsonErr.localizedDescription ?: @"Failed to parse JSON/plist response";
-    }
+    if (!parsed && outError) *outError = jsonErr.localizedDescription ?: @"Failed to parse JSON/plist response";
     return parsed;
+}
+
+#pragma mark - InstallCoordination.framework Placeholder Listing & Cleanup
+
+static NSArray<NSString *> *MCPListIXPlaceholders(NSString *filterBundleId) {
+    MCPAppStoreLoadPrivateFrameworks();
+    NSMutableOrderedSet<NSString *> *found = [NSMutableOrderedSet orderedSet];
+
+    void (^probe)(void) = ^{
+        // 1. LaunchServices placeholderApplications
+        Class lsCls = objc_getClass("LSApplicationWorkspace");
+        id ws = lsCls ? MCPMsg0(lsCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
+        NSArray *phs = ws ? MCPMsg0(ws, NSSelectorFromString(@"placeholderApplications")) : nil;
+        if ([phs isKindOfClass:[NSArray class]]) {
+            for (id proxy in phs) {
+                id bid = MCPMsg0(proxy, NSSelectorFromString(@"applicationIdentifier"));
+                if ([bid isKindOfClass:[NSString class]] && [bid length] > 0) {
+                    if (!filterBundleId.length || [bid isEqualToString:filterBundleId]) {
+                        [found addObject:bid];
+                    }
+                }
+            }
+        }
+
+        // 2. IXAppInstallCoordinator enumeratorForCoordinatorsWithError:
+        Class ixCoordCls = objc_getClass("IXAppInstallCoordinator");
+        SEL enumSel = NSSelectorFromString(@"enumeratorForCoordinatorsWithError:");
+        if (ixCoordCls && [ixCoordCls respondsToSelector:enumSel]) {
+            NSError *enumErr = nil;
+            id enumerator = ((id (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(ixCoordCls, enumSel, &enumErr);
+            if ([enumerator respondsToSelector:@selector(nextObject)]) {
+                id coord = nil;
+                NSUInteger guard = 0;
+                while ((coord = MCPMsg0(enumerator, @selector(nextObject))) != nil && guard++ < 256) {
+                    id ident = MCPMsg0(coord, NSSelectorFromString(@"identity"));
+                    id bid = ident ? MCPMsg0(ident, NSSelectorFromString(@"bundleIdentifier")) : nil;
+                    if ([bid isKindOfClass:[NSString class]] && [bid length] > 0) {
+                        if (!filterBundleId.length || [bid isEqualToString:filterBundleId]) {
+                            [found addObject:bid];
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if (!MCPRunWithEffectiveUIDEx(501, NULL, probe)) {
+        probe();
+    }
+    return [found array];
+}
+
+static NSDictionary *MCPCancelIXPlaceholders(NSString *bundleId) {
+    MCPAppStoreLoadPrivateFrameworks();
+    void *ixHandle = dlopen("/System/Library/PrivateFrameworks/InstallCoordination.framework/InstallCoordination", RTLD_NOW | RTLD_GLOBAL);
+    Class ixIdentCls = objc_getClass("IXApplicationIdentity");
+    Class ixCoordCls = objc_getClass("IXAppInstallCoordinator");
+
+    NSMutableOrderedSet<NSString *> *targets = [NSMutableOrderedSet orderedSet];
+    if (bundleId.length > 0) {
+        [targets addObject:bundleId];
+    } else {
+        [targets addObjectsFromArray:MCPListIXPlaceholders(nil)];
+    }
+
+    NSMutableArray<NSString *> *cleared = [NSMutableArray array];
+    NSMutableArray<NSString *> *errors = [NSMutableArray array];
+
+    void (^cancelBlock)(void) = ^{
+        if (!ixCoordCls || !ixIdentCls) {
+            [errors addObject:@"InstallCoordination classes unavailable"];
+            return;
+        }
+        SEL initIdentSel = NSSelectorFromString(@"initWithBundleIdentifier:");
+        SEL cancelForAppSel = NSSelectorFromString(@"cancelCoordinatorForAppWithIdentity:withReason:client:error:");
+        SEL coordForAppSel = NSSelectorFromString(@"coordinatorForAppWithIdentity:withClient:createIfNotExisting:created:error:");
+        SEL cancelInstSel = NSSelectorFromString(@"cancelForReason:client:error:");
+        SEL enumSel = NSSelectorFromString(@"enumeratorForCoordinatorsWithError:");
+        NSError *reasonErr = [NSError errorWithDomain:@"com.witchan.ios-mcp.appstore"
+                                                 code:-100
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Cancelled by ios-mcp stall watchdog"}];
+
+        for (NSString *targetBid in targets) {
+            id ident = nil;
+            if ([ixIdentCls instancesRespondToSelector:initIdentSel]) {
+                ident = ((id (*)(id, SEL, id))objc_msgSend)([ixIdentCls alloc], initIdentSel, targetBid);
+            }
+            if (!ident) continue;
+
+            BOOL anySuccess = NO;
+            // Try client IDs 1, 2, 3, 4 as required by InstallCoordination ownership rules
+            for (NSUInteger client = 1; client <= 4; client++) {
+                if ([ixCoordCls respondsToSelector:cancelForAppSel]) {
+                    NSError *cErr = nil;
+                    BOOL ok = ((BOOL (*)(id, SEL, id, id, NSUInteger, NSError * __autoreleasing *))objc_msgSend)(
+                        ixCoordCls, cancelForAppSel, ident, reasonErr, client, &cErr);
+                    if (ok) {
+                        anySuccess = YES;
+                    } else if (cErr && cErr.code != 4) {
+                        [errors addObject:[NSString stringWithFormat:@"%@[c%lu]: %@", targetBid, (unsigned long)client, MCPDecodeStoreError(cErr)]];
+                    }
+                }
+                if ([ixCoordCls respondsToSelector:coordForAppSel]) {
+                    BOOL created = NO;
+                    NSError *getErr = nil;
+                    id coord = ((id (*)(id, SEL, id, NSUInteger, BOOL, BOOL *, NSError * __autoreleasing *))objc_msgSend)(
+                        ixCoordCls, coordForAppSel, ident, client, NO, &created, &getErr);
+                    if (coord && [coord respondsToSelector:cancelInstSel]) {
+                        NSError *ciErr = nil;
+                        BOOL ok = ((BOOL (*)(id, SEL, id, NSUInteger, NSError * __autoreleasing *))objc_msgSend)(
+                            coord, cancelInstSel, reasonErr, client, &ciErr);
+                        if (ok) anySuccess = YES;
+                    }
+                }
+            }
+
+            // Also scan enumerator for matching live coordinators
+            if ([ixCoordCls respondsToSelector:enumSel]) {
+                NSError *eErr = nil;
+                id enumerator = ((id (*)(id, SEL, NSError * __autoreleasing *))objc_msgSend)(ixCoordCls, enumSel, &eErr);
+                id coord = nil;
+                NSUInteger guard = 0;
+                while (enumerator && (coord = MCPMsg0(enumerator, @selector(nextObject))) != nil && guard++ < 256) {
+                    id cIdent = MCPMsg0(coord, NSSelectorFromString(@"identity"));
+                    id cBid = cIdent ? MCPMsg0(cIdent, NSSelectorFromString(@"bundleIdentifier")) : nil;
+                    if ([cBid isEqual:targetBid] && [coord respondsToSelector:cancelInstSel]) {
+                        for (NSUInteger client = 1; client <= 4; client++) {
+                            NSError *ciErr = nil;
+                            if (((BOOL (*)(id, SEL, id, NSUInteger, NSError * __autoreleasing *))objc_msgSend)(
+                                    coord, cancelInstSel, reasonErr, client, &ciErr)) {
+                                anySuccess = YES;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (anySuccess) {
+                [cleared addObject:targetBid];
+            }
+        }
+    };
+
+    // Prefer root (0) if available for InstallCoordination cancel privileges, else mobile (501)
+    if (!MCPRunWithEffectiveUIDEx(0, NULL, cancelBlock)) {
+        MCPRunWithEffectiveUIDEx(501, NULL, cancelBlock);
+    }
+
+    NSArray<NSString *> *remaining = MCPListIXPlaceholders(bundleId);
+    // If target disappeared from placeholder list even if cancel returned NO (already finished aborting), count it cleared
+    for (NSString *t in targets) {
+        if (![remaining containsObject:t] && ![cleared containsObject:t] && bundleId.length > 0) {
+            [cleared addObject:t];
+        }
+    }
+
+    return @{
+        @"ix_loaded": @(ixHandle != NULL && ixCoordCls != nil),
+        @"cleared_ix_placeholders": cleared,
+        @"remaining_placeholders": remaining,
+        @"errors": errors
+    };
 }
 
 #pragma mark - Active Store Account Resolution
@@ -200,37 +515,36 @@ static NSDictionary *MCPResolveActiveStoreAccount(id *outSSAccountObj) {
     void (^probeAccount)(void) = ^{
         Class SSAccountStoreCls = objc_getClass("SSAccountStore");
         if (SSAccountStoreCls) {
-            id store = MCPMsgSend0(SSAccountStoreCls, NSSelectorFromString(@"defaultStore"));
-            id acct = MCPMsgSend0(store, NSSelectorFromString(@"activeAccount"));
+            id store = MCPMsg0(SSAccountStoreCls, NSSelectorFromString(@"defaultStore"));
+            id acct = MCPMsg0(store, NSSelectorFromString(@"activeAccount"));
             if (acct) {
                 activeAccount = acct;
-                id uid = MCPMsgSend0(acct, NSSelectorFromString(@"uniqueIdentifier"));
+                id uid = MCPMsg0(acct, NSSelectorFromString(@"uniqueIdentifier"));
                 if ([uid isKindOfClass:[NSNumber class]]) dsid = uid;
-                id name = MCPMsgSend0(acct, NSSelectorFromString(@"accountName"));
+                id name = MCPMsg0(acct, NSSelectorFromString(@"accountName"));
                 if ([name isKindOfClass:[NSString class]]) accountName = name;
-                id sf = MCPMsgSend0(acct, NSSelectorFromString(@"storeFrontIdentifier"));
+                id sf = MCPMsg0(acct, NSSelectorFromString(@"storeFrontIdentifier"));
                 if ([sf isKindOfClass:[NSString class]]) storeFront = sf;
                 source = @"SSAccountStore";
             }
         }
-
         if (!dsid || !accountName) {
             Class ACAccountStoreCls = objc_getClass("ACAccountStore");
             if (ACAccountStoreCls) {
-                id acStore = MCPMsgSend0(ACAccountStoreCls, NSSelectorFromString(@"defaultStore"));
+                id acStore = MCPMsg0(ACAccountStoreCls, NSSelectorFromString(@"defaultStore"));
                 if (!acStore) acStore = [[ACAccountStoreCls alloc] init];
-                id amsAcct = MCPMsgSend0(acStore, NSSelectorFromString(@"ams_activeiTunesAccount"));
+                id amsAcct = MCPMsg0(acStore, NSSelectorFromString(@"ams_activeiTunesAccount"));
                 if (amsAcct) {
                     if (!accountName) {
-                        id u = MCPMsgSend0(amsAcct, NSSelectorFromString(@"username"));
+                        id u = MCPMsg0(amsAcct, NSSelectorFromString(@"username"));
                         if ([u isKindOfClass:[NSString class]]) accountName = u;
                     }
                     if (!dsid) {
-                        id d = MCPMsgSend0(amsAcct, NSSelectorFromString(@"ams_DSID"));
+                        id d = MCPMsg0(amsAcct, NSSelectorFromString(@"ams_DSID"));
                         if ([d isKindOfClass:[NSNumber class]]) dsid = d;
                     }
                     if (!storeFront) {
-                        id sf = MCPMsgSend0(amsAcct, NSSelectorFromString(@"ams_storefront"));
+                        id sf = MCPMsg0(amsAcct, NSSelectorFromString(@"ams_storefront"));
                         if ([sf isKindOfClass:[NSString class]]) storeFront = sf;
                     }
                     if ([source isEqualToString:@"none"]) source = @"AppleMediaServices";
@@ -239,10 +553,9 @@ static NSDictionary *MCPResolveActiveStoreAccount(id *outSSAccountObj) {
         }
     };
 
-    // First try in mobile (501) context where itunesstored/amsaccountsd user sessions live
-    MCPRunWithEffectiveUID(501, probeAccount);
-    if (!activeAccount && !dsid) {
-        MCPRunWithEffectiveUID(0, probeAccount);
+    MCPRunWithEffectiveUIDEx(501, NULL, probeAccount);
+    if (!activeAccount && !dsid && getuid() == 0) {
+        MCPRunWithEffectiveUIDEx(0, NULL, probeAccount);
     }
 
     if (outSSAccountObj) *outSSAccountObj = activeAccount;
@@ -256,20 +569,20 @@ static NSDictionary *MCPResolveActiveStoreAccount(id *outSSAccountObj) {
     return info;
 }
 
-#pragma mark - Local Installed App & iTunesMetadata.plist Scanner
+#pragma mark - Installed App & iTunesMetadata.plist Inspector
 
 static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint64_t targetAdamId) {
     MCPAppStoreLoadPrivateFrameworks();
     __block NSMutableDictionary *result = [NSMutableDictionary dictionary];
 
-    MCPRunWithEffectiveUID(0, ^{
+    void (^inspectBlock)(void) = ^{
         Class LSWorkspaceCls = objc_getClass("LSApplicationWorkspace");
-        id workspace = LSWorkspaceCls ? MCPMsgSend0(LSWorkspaceCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
+        id workspace = LSWorkspaceCls ? MCPMsg0(LSWorkspaceCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
         id matchedProxy = nil;
         NSString *resolvedBundleId = bundleId;
 
         if (workspace && resolvedBundleId.length > 0) {
-            matchedProxy = MCPMsgSend1(workspace, NSSelectorFromString(@"applicationProxyForIdentifier:"), resolvedBundleId);
+            matchedProxy = MCPMsg1(workspace, NSSelectorFromString(@"applicationProxyForIdentifier:"), resolvedBundleId);
             if (matchedProxy) {
                 SEL installed = NSSelectorFromString(@"isInstalled");
                 if ([matchedProxy respondsToSelector:installed]) {
@@ -278,9 +591,9 @@ static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint6
                     if (!type || sig.numberOfArguments != 2) {
                         matchedProxy = nil;
                     } else if (!strcmp(type, @encode(BOOL))) {
-                        if (!MCPMsgSendBool0(matchedProxy, installed)) matchedProxy = nil;
+                        if (!MCPMsgBool0(matchedProxy, installed)) matchedProxy = nil;
                     } else if (*type == '@') {
-                        id flag = MCPMsgSend0(matchedProxy, installed);
+                        id flag = MCPMsg0(matchedProxy, installed);
                         if ([flag respondsToSelector:@selector(boolValue)] && ![flag boolValue]) matchedProxy = nil;
                     } else {
                         matchedProxy = nil;
@@ -290,15 +603,15 @@ static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint6
         }
 
         if (!matchedProxy && workspace) {
-            NSArray *allApps = MCPMsgSend0(workspace, NSSelectorFromString(@"allInstalledApplications"));
+            NSArray *allApps = MCPMsg0(workspace, NSSelectorFromString(@"allInstalledApplications"));
             for (id proxy in allApps) {
-                NSString *bid = MCPMsgSend0(proxy, NSSelectorFromString(@"applicationIdentifier"));
+                NSString *bid = MCPMsg0(proxy, NSSelectorFromString(@"applicationIdentifier"));
                 if (resolvedBundleId.length > 0 && [bid isEqualToString:resolvedBundleId]) {
                     matchedProxy = proxy;
                     break;
                 }
                 if (targetAdamId > 0) {
-                    id itemID = MCPMsgSend0(proxy, NSSelectorFromString(@"itemID"));
+                    id itemID = MCPMsg0(proxy, NSSelectorFromString(@"itemID"));
                     if ([itemID respondsToSelector:@selector(unsignedLongLongValue)] &&
                         [itemID unsignedLongLongValue] == targetAdamId) {
                         matchedProxy = proxy;
@@ -310,29 +623,28 @@ static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint6
         }
 
         NSString *bundlePath = nil;
-        NSString *dataContainerPath = nil;
         if (matchedProxy) {
             result[@"installed"] = @YES;
             if (resolvedBundleId.length) result[@"bundle_id"] = resolvedBundleId;
-            id bURL = MCPMsgSend0(matchedProxy, NSSelectorFromString(@"bundleURL"));
+            id bURL = MCPMsg0(matchedProxy, NSSelectorFromString(@"bundleURL"));
             if ([bURL isKindOfClass:[NSURL class]]) {
                 bundlePath = [((NSURL *)bURL).path stringByStandardizingPath];
                 if (bundlePath.length) result[@"bundle_path"] = bundlePath;
             }
-            id dURL = MCPMsgSend0(matchedProxy, NSSelectorFromString(@"dataContainerURL"));
+            id dURL = MCPMsg0(matchedProxy, NSSelectorFromString(@"dataContainerURL"));
             if ([dURL isKindOfClass:[NSURL class]]) {
-                dataContainerPath = [((NSURL *)dURL).path stringByStandardizingPath];
-                if (dataContainerPath.length) result[@"data_container_path"] = dataContainerPath;
+                NSString *dp = [((NSURL *)dURL).path stringByStandardizingPath];
+                if (dp.length) result[@"data_container_path"] = dp;
             }
-            id shortVer = MCPMsgSend0(matchedProxy, NSSelectorFromString(@"shortVersionString"));
+            id shortVer = MCPMsg0(matchedProxy, NSSelectorFromString(@"shortVersionString"));
             if ([shortVer isKindOfClass:[NSString class]]) result[@"installed_version"] = shortVer;
-            id bundleVer = MCPMsgSend0(matchedProxy, NSSelectorFromString(@"bundleVersion"));
+            id bundleVer = MCPMsg0(matchedProxy, NSSelectorFromString(@"bundleVersion"));
             if ([bundleVer isKindOfClass:[NSString class]]) result[@"installed_build"] = bundleVer;
-            id itemID = MCPMsgSend0(matchedProxy, NSSelectorFromString(@"itemID"));
+            id itemID = MCPMsg0(matchedProxy, NSSelectorFromString(@"itemID"));
             if ([itemID respondsToSelector:@selector(unsignedLongLongValue)] && [itemID unsignedLongLongValue] > 0) {
                 result[@"adam_id"] = @([itemID unsignedLongLongValue]);
             }
-            id extVer = MCPMsgSend0(matchedProxy, NSSelectorFromString(@"externalVersionIdentifier"));
+            id extVer = MCPMsg0(matchedProxy, NSSelectorFromString(@"externalVersionIdentifier"));
             if ([extVer respondsToSelector:@selector(unsignedLongLongValue)] && [extVer unsignedLongLongValue] > 0) {
                 result[@"installed_ext_vrs_id"] = @([extVer unsignedLongLongValue]);
             }
@@ -340,12 +652,9 @@ static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint6
             result[@"installed"] = @NO;
         }
 
-        // Check iTunesMetadata.plist in parent bundle container (/var/containers/Bundle/Application/<UUID>/iTunesMetadata.plist)
         NSString *bundleContainerDir = bundlePath.length ? [bundlePath stringByDeletingLastPathComponent] : nil;
         NSString *metadataPath = bundleContainerDir.length ? [bundleContainerDir stringByAppendingPathComponent:@"iTunesMetadata.plist"] : nil;
-
-        if (!metadataPath || ![[NSFileManager defaultManager] fileExistsAtPath:metadataPath]) {
-            // Scan /var/containers/Bundle/Application for matching iTunesMetadata.plist
+        if ((!metadataPath || ![[NSFileManager defaultManager] isReadableFileAtPath:metadataPath]) && geteuid() == 0) {
             NSString *appsRoot = @"/var/containers/Bundle/Application";
             NSArray<NSString *> *uuids = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:appsRoot error:nil];
             for (NSString *uuid in uuids) {
@@ -363,7 +672,7 @@ static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint6
             }
         }
 
-        if (metadataPath && [[NSFileManager defaultManager] fileExistsAtPath:metadataPath]) {
+        if (metadataPath && [[NSFileManager defaultManager] isReadableFileAtPath:metadataPath]) {
             NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metadataPath];
             if ([meta isKindOfClass:[NSDictionary class]]) {
                 result[@"itunes_metadata_path"] = metadataPath;
@@ -382,17 +691,18 @@ static NSDictionary *MCPInspectInstalledAppAndMetadata(NSString *bundleId, uint6
                 if ([meta[@"softwareVersionExternalIdentifiers"] isKindOfClass:[NSArray class]]) {
                     result[@"metadata_ext_vrs_ids"] = meta[@"softwareVersionExternalIdentifiers"];
                 }
-                if ([meta[@"appleId"] isKindOfClass:[NSString class]]) {
-                    result[@"purchaser_apple_id"] = meta[@"appleId"];
-                }
             }
         }
-    });
+    };
 
+    if (!MCPRunWithEffectiveUIDEx(0, NULL, inspectBlock)) {
+        result[@"metadata_root_skipped"] = @YES;
+        inspectBlock();
+    }
     return result;
 }
 
-#pragma mark - Upgrade 37: App Store Search, Lookup & MuffinStore Version History Catalog
+#pragma mark - Search & MuffinStore Version History
 
 static NSDictionary *MCPFormatITunesTrackItem(NSDictionary *item) {
     if (![item isKindOfClass:[NSDictionary class]]) return @{};
@@ -411,11 +721,8 @@ static NSDictionary *MCPFormatITunesTrackItem(NSDictionary *item) {
     if ([item[@"currency"] isKindOfClass:[NSString class]]) entry[@"currency"] = item[@"currency"];
     if ([item[@"sellerName"] isKindOfClass:[NSString class]]) entry[@"seller_name"] = item[@"sellerName"];
     if ([item[@"artistName"] isKindOfClass:[NSString class]]) entry[@"artist_name"] = item[@"artistName"];
-    if ([item[@"currentVersionReleaseDate"] isKindOfClass:[NSString class]]) {
-        entry[@"release_date"] = item[@"currentVersionReleaseDate"];
-    } else if ([item[@"releaseDate"] isKindOfClass:[NSString class]]) {
-        entry[@"release_date"] = item[@"releaseDate"];
-    }
+    if ([item[@"currentVersionReleaseDate"] isKindOfClass:[NSString class]]) entry[@"release_date"] = item[@"currentVersionReleaseDate"];
+    else if ([item[@"releaseDate"] isKindOfClass:[NSString class]]) entry[@"release_date"] = item[@"releaseDate"];
     if ([item[@"fileSizeBytes"] isKindOfClass:[NSString class]] || [item[@"fileSizeBytes"] isKindOfClass:[NSNumber class]]) {
         entry[@"file_size_bytes"] = @([item[@"fileSizeBytes"] longLongValue]);
     }
@@ -429,51 +736,42 @@ static NSDictionary *MCPFormatITunesTrackItem(NSDictionary *item) {
     return entry;
 }
 
-// Query StoreServices SSLookupRequest for authoritative softwareVersionExternalIdentifiers
 static NSArray<NSNumber *> *MCPFetchStoreServicesExternalVersionIDs(uint64_t adamId, NSString *storeFront) {
     if (adamId == 0) return @[];
     MCPAppStoreLoadPrivateFrameworks();
-
     NSMutableArray<NSNumber *> *extIds = [NSMutableArray array];
 
-    // 1. Try SSLookupRequest in mobile (501) context
-    MCPRunWithEffectiveUID(501, ^{
+    MCPRunWithEffectiveUIDEx(501, NULL, ^{
         Class SSLookupRequestCls = objc_getClass("SSLookupRequest");
         if (!SSLookupRequestCls) return;
         id lookupReq = [[SSLookupRequestCls alloc] init];
         if (!lookupReq) return;
-
-        MCPMsgSendVoid1(lookupReq, NSSelectorFromString(@"setKeyProfile:"), @"lockup");
+        MCPMsgVoid1(lookupReq, NSSelectorFromString(@"setKeyProfile:"), @"lockup");
         NSString *idStr = [NSString stringWithFormat:@"%llu", adamId];
-        MCPMsgSendVoid2(lookupReq, NSSelectorFromString(@"setValue:forRequestParameter:"), idStr, @"id");
-        MCPMsgSendVoid2(lookupReq, NSSelectorFromString(@"setValue:forRequestParameter:"), @"2", @"version");
-
+        MCPMsgVoid2(lookupReq, NSSelectorFromString(@"setValue:forRequestParameter:"), idStr, @"id");
+        MCPMsgVoid2(lookupReq, NSSelectorFromString(@"setValue:forRequestParameter:"), @"2", @"version");
         SEL startSel = NSSelectorFromString(@"startWithLookupBlock:");
         if ([lookupReq respondsToSelector:startSel]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             NSMutableArray<NSNumber *> *pending = [NSMutableArray array];
             void (^lookupBlock)(id, NSError *) = ^(id response, NSError *error) {
                 if (response && !error) {
-                    id item = MCPMsgSend1(response, NSSelectorFromString(@"itemForKey:"), idStr);
+                    id item = MCPMsg1(response, NSSelectorFromString(@"itemForKey:"), idStr);
                     if (!item) {
-                        NSArray *allItems = MCPMsgSend0(response, NSSelectorFromString(@"allItems"));
+                        NSArray *allItems = MCPMsg0(response, NSSelectorFromString(@"allItems"));
                         item = [allItems isKindOfClass:NSArray.class] ? allItems.firstObject : nil;
                     }
                     if (item) {
-                        id rawDict = MCPMsgSend0(item, NSSelectorFromString(@"lookupDictionary"));
-                        NSArray *rawArr = nil;
-                        if ([rawDict isKindOfClass:[NSDictionary class]]) {
-                            rawArr = [rawDict[@"softwareVersionExternalIdentifiers"] isKindOfClass:[NSArray class]]
-                                ? rawDict[@"softwareVersionExternalIdentifiers"] : nil;
+                        id rawDict = MCPMsg0(item, NSSelectorFromString(@"lookupDictionary"));
+                        NSArray *rawArr = [rawDict isKindOfClass:[NSDictionary class]] ? rawDict[@"softwareVersionExternalIdentifiers"] : nil;
+                        if (![rawArr isKindOfClass:[NSArray class]]) {
+                            rawArr = MCPMsg1(item, NSSelectorFromString(@"valueForProperty:"), @"softwareVersionExternalIdentifiers");
                         }
-                        if (!rawArr) {
-                            id propVal = MCPMsgSend1(item, NSSelectorFromString(@"valueForProperty:"), @"softwareVersionExternalIdentifiers");
-                            if ([propVal isKindOfClass:[NSArray class]]) rawArr = propVal;
-                        }
-                        for (id v in rawArr) {
-                            if ([v respondsToSelector:@selector(unsignedLongLongValue)]) {
-                                uint64_t val = [v unsignedLongLongValue];
-                                if (val > 0) [pending addObject:@(val)];
+                        if ([rawArr isKindOfClass:[NSArray class]]) {
+                            for (id v in rawArr) {
+                                if ([v respondsToSelector:@selector(unsignedLongLongValue)] && [v unsignedLongLongValue] > 0) {
+                                    [pending addObject:@([v unsignedLongLongValue])];
+                                }
                             }
                         }
                     }
@@ -481,12 +779,12 @@ static NSArray<NSNumber *> *MCPFetchStoreServicesExternalVersionIDs(uint64_t ada
                 dispatch_semaphore_signal(sem);
             };
             ((void (*)(id, SEL, id))objc_msgSend)(lookupReq, startSel, lookupBlock);
-            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC)) == 0)
+            if (MCPWaitForSemaphoreWithRunLoop(sem, 5.0)) {
                 [extIds addObjectsFromArray:pending];
+            }
         }
     });
 
-    // 2. Fallback: Query Apple's client-api / iTunes lookup endpoint with X-Apple-Store-Front header
     if (extIds.count == 0) {
         NSString *sf = storeFront.length ? storeFront : @"143441-1,29";
         NSString *urlStr = [NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%llu&entity=software", adamId];
@@ -497,42 +795,31 @@ static NSArray<NSNumber *> *MCPFetchStoreServicesExternalVersionIDs(uint64_t ada
         if ([json isKindOfClass:[NSDictionary class]]) {
             NSArray *results = [json[@"results"] isKindOfClass:[NSArray class]] ? json[@"results"] : nil;
             NSDictionary *first = [results.firstObject isKindOfClass:[NSDictionary class]] ? results.firstObject : nil;
-            NSArray *rawArr = [first[@"softwareVersionExternalIdentifiers"] isKindOfClass:[NSArray class]]
-                ? first[@"softwareVersionExternalIdentifiers"] : nil;
+            NSArray *rawArr = [first[@"softwareVersionExternalIdentifiers"] isKindOfClass:[NSArray class]] ? first[@"softwareVersionExternalIdentifiers"] : nil;
             for (id v in rawArr) {
-                if ([v respondsToSelector:@selector(unsignedLongLongValue)]) {
-                    uint64_t val = [v unsignedLongLongValue];
-                    if (val > 0) [extIds addObject:@(val)];
+                if ([v respondsToSelector:@selector(unsignedLongLongValue)] && [v unsignedLongLongValue] > 0) {
+                    [extIds addObject:@([v unsignedLongLongValue])];
                 }
             }
         }
     }
-
     return extIds;
 }
 
-// MuffinStore Version History Pipeline (Section 8.2: Strategy A + Strategy B + Local iTunesMetadata.plist)
 static NSDictionary *MCPFetchVersionHistoryForApp(NSString *bundleIdInput,
                                                   uint64_t adamIdInput,
                                                   NSString *country,
                                                   NSString **outError) {
     if (outError) *outError = nil;
     NSString *cc = (country.length > 0) ? country.uppercaseString : @"US";
-
     NSString *bundleId = bundleIdInput;
     uint64_t adamId = adamIdInput;
     NSDictionary *trackMetadata = nil;
 
-    // Step 1: Check local installed app & iTunesMetadata.plist first
     NSDictionary *installedInfo = MCPInspectInstalledAppAndMetadata(bundleId, adamId);
-    if (!bundleId.length && [installedInfo[@"bundle_id"] isKindOfClass:[NSString class]]) {
-        bundleId = installedInfo[@"bundle_id"];
-    }
-    if (adamId == 0 && [installedInfo[@"adam_id"] respondsToSelector:@selector(unsignedLongLongValue)]) {
-        adamId = [installedInfo[@"adam_id"] unsignedLongLongValue];
-    }
+    if (!bundleId.length && [installedInfo[@"bundle_id"] isKindOfClass:[NSString class]]) bundleId = installedInfo[@"bundle_id"];
+    if (adamId == 0 && [installedInfo[@"adam_id"] respondsToSelector:@selector(unsignedLongLongValue)]) adamId = [installedInfo[@"adam_id"] unsignedLongLongValue];
 
-    // Step 2: Query iTunes Lookup API to resolve bundleId <-> adamId and current store version
     NSString *lookupURL = nil;
     if (adamId > 0) {
         lookupURL = [NSString stringWithFormat:@"https://itunes.apple.com/lookup?id=%llu&country=%@", adamId, cc];
@@ -549,12 +836,8 @@ static NSDictionary *MCPFetchVersionHistoryForApp(NSString *bundleIdInput,
             NSArray *results = [json[@"results"] isKindOfClass:[NSArray class]] ? json[@"results"] : nil;
             if ([results.firstObject isKindOfClass:[NSDictionary class]]) {
                 trackMetadata = MCPFormatITunesTrackItem(results.firstObject);
-                if (adamId == 0 && [trackMetadata[@"adam_id"] respondsToSelector:@selector(unsignedLongLongValue)]) {
-                    adamId = [trackMetadata[@"adam_id"] unsignedLongLongValue];
-                }
-                if (!bundleId.length && [trackMetadata[@"bundle_id"] isKindOfClass:[NSString class]]) {
-                    bundleId = trackMetadata[@"bundle_id"];
-                }
+                if (adamId == 0) adamId = [trackMetadata[@"adam_id"] unsignedLongLongValue];
+                if (!bundleId.length && [trackMetadata[@"bundle_id"] isKindOfClass:[NSString class]]) bundleId = trackMetadata[@"bundle_id"];
             }
         }
     }
@@ -564,83 +847,44 @@ static NSDictionary *MCPFetchVersionHistoryForApp(NSString *bundleIdInput,
         return nil;
     }
 
-    // Re-check installed info now that both bundleId and adamId are resolved
     installedInfo = MCPInspectInstalledAppAndMetadata(bundleId, adamId);
     NSDictionary *accountInfo = MCPResolveActiveStoreAccount(NULL);
 
-    // Step 3: Collect raw softwareVersionExternalIdentifiers (Apple Manifest + iTunesMetadata.plist)
     NSMutableOrderedSet<NSNumber *> *orderedExtIds = [NSMutableOrderedSet orderedSet];
-    NSArray *metaExtIds = [installedInfo[@"metadata_ext_vrs_ids"] isKindOfClass:[NSArray class]]
-        ? installedInfo[@"metadata_ext_vrs_ids"] : nil;
-    for (id v in metaExtIds) {
+    for (id v in ([installedInfo[@"metadata_ext_vrs_ids"] isKindOfClass:[NSArray class]] ? installedInfo[@"metadata_ext_vrs_ids"] : @[])) {
         if ([v respondsToSelector:@selector(unsignedLongLongValue)] && [v unsignedLongLongValue] > 0) {
             [orderedExtIds addObject:@([v unsignedLongLongValue])];
         }
     }
+    [orderedExtIds addObjectsFromArray:MCPFetchStoreServicesExternalVersionIDs(adamId, accountInfo[@"storefront"])];
 
-    NSArray<NSNumber *> *storeExtIds = MCPFetchStoreServicesExternalVersionIDs(adamId, accountInfo[@"storefront"]);
-    for (NSNumber *num in storeExtIds) {
-        [orderedExtIds addObject:num];
-    }
-
-    // Step 4: Strategy A — Query mineek/MuffinStore Version Catalog API (apis.bilin.eu.org/history/<adamId>)
     NSMutableDictionary<NSNumber *, NSMutableDictionary *> *versionByExtId = [NSMutableDictionary dictionary];
     NSString *catalogSource = @"none";
-
-    NSString *bilinURL = [NSString stringWithFormat:@"https://apis.bilin.eu.org/history/%llu", adamId];
-    NSMutableURLRequest *bilinReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:bilinURL]];
-    [bilinReq setValue:@"MuffinStore/1.1 (iOS; arm64e)" forHTTPHeaderField:@"User-Agent"];
-    id bilinJSON = MCPFetchJSONSynchronously(bilinReq, NULL, 4.5, NULL);
-    NSArray *bilinData = nil;
-    if ([bilinJSON isKindOfClass:[NSDictionary class]] && [bilinJSON[@"data"] isKindOfClass:[NSArray class]]) {
-        bilinData = bilinJSON[@"data"];
-    } else if ([bilinJSON isKindOfClass:[NSArray class]]) {
-        bilinData = (NSArray *)bilinJSON;
-    }
-
-    if (bilinData.count > 0) {
-        catalogSource = @"apis.bilin.eu.org (MuffinStore)";
-        for (id row in bilinData) {
-            if (![row isKindOfClass:[NSDictionary class]]) continue;
-            id extRaw = row[@"external_identifier"] ?: (row[@"appExtVrsId"] ?: row[@"id"]);
-            uint64_t extVal = [extRaw respondsToSelector:@selector(unsignedLongLongValue)] ? [extRaw unsignedLongLongValue] : 0;
-            if (extVal == 0) continue;
-            NSString *verStr = [row[@"bundle_version"] isKindOfClass:[NSString class]] ? row[@"bundle_version"]
-                : ([row[@"version"] isKindOfClass:[NSString class]] ? row[@"version"] : nil);
-            NSString *createdAt = [row[@"created_at"] isKindOfClass:[NSString class]] ? row[@"created_at"]
-                : ([row[@"release_date"] isKindOfClass:[NSString class]] ? row[@"release_date"] : nil);
-
-            NSMutableDictionary *vEntry = [NSMutableDictionary dictionary];
-            vEntry[@"appExtVrsId"] = [NSString stringWithFormat:@"%llu", extVal];
-            vEntry[@"external_version_id"] = @(extVal);
-            if (verStr.length) vEntry[@"version"] = verStr;
-            if (createdAt.length) vEntry[@"releaseDate"] = createdAt;
-            versionByExtId[@(extVal)] = vEntry;
-            [orderedExtIds addObject:@(extVal)];
-        }
-    }
-
-    // Secondary Catalog Fallback if bilin was unreachable or empty
-    if (versionByExtId.count == 0) {
-        NSString *timURL = [NSString stringWithFormat:@"https://api.timbrd.com/apple/app-version/index.php?id=%llu", adamId];
-        NSMutableURLRequest *timReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:timURL]];
-        [timReq setValue:@"MuffinStore/1.1 (iOS; arm64e)" forHTTPHeaderField:@"User-Agent"];
-        id timJSON = MCPFetchJSONSynchronously(timReq, NULL, 4.5, NULL);
-        NSArray *timArr = [timJSON isKindOfClass:[NSArray class]] ? (NSArray *)timJSON
-            : ([timJSON isKindOfClass:[NSDictionary class]] && [timJSON[@"data"] isKindOfClass:[NSArray class]] ? timJSON[@"data"] : nil);
-        if (timArr.count > 0) {
-            catalogSource = @"api.timbrd.com";
-            for (id row in timArr) {
+    NSArray<NSDictionary *> *catalogEndpoints = @[
+        @{@"name": @"apis.bilin.eu.org (MuffinStore)", @"url": [NSString stringWithFormat:@"https://apis.bilin.eu.org/history/%llu", adamId]},
+        @{@"name": @"api.timbrd.com", @"url": [NSString stringWithFormat:@"https://api.timbrd.com/apple/app-version/index.php?id=%llu", adamId]}
+    ];
+    for (NSDictionary *ep in catalogEndpoints) {
+        if (versionByExtId.count > 0) break;
+        NSMutableURLRequest *creq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:ep[@"url"]]];
+        [creq setValue:@"MuffinStore/1.1 (iOS; arm64e)" forHTTPHeaderField:@"User-Agent"];
+        id cjson = MCPFetchJSONSynchronously(creq, NULL, 4.5, NULL);
+        NSArray *rows = [cjson isKindOfClass:[NSArray class]] ? (NSArray *)cjson :
+                        ([cjson isKindOfClass:[NSDictionary class]] && [cjson[@"data"] isKindOfClass:[NSArray class]] ? cjson[@"data"] : nil);
+        if (rows.count > 0) {
+            catalogSource = ep[@"name"];
+            for (id row in rows) {
                 if (![row isKindOfClass:[NSDictionary class]]) continue;
-                id extRaw = row[@"external_identifier"] ?: row[@"bundle_version_id"];
+                id extRaw = row[@"external_identifier"] ?: (row[@"appExtVrsId"] ?: (row[@"bundle_version_id"] ?: row[@"id"]));
                 uint64_t extVal = [extRaw respondsToSelector:@selector(unsignedLongLongValue)] ? [extRaw unsignedLongLongValue] : 0;
                 if (extVal == 0) continue;
-                NSString *verStr = [row[@"bundle_version"] isKindOfClass:[NSString class]] ? row[@"bundle_version"] : nil;
-                NSString *createdAt = [row[@"created_at"] isKindOfClass:[NSString class]] ? row[@"created_at"] : nil;
-
                 NSMutableDictionary *vEntry = [NSMutableDictionary dictionary];
                 vEntry[@"appExtVrsId"] = [NSString stringWithFormat:@"%llu", extVal];
                 vEntry[@"external_version_id"] = @(extVal);
+                NSString *verStr = [row[@"bundle_version"] isKindOfClass:[NSString class]] ? row[@"bundle_version"] :
+                                   ([row[@"version"] isKindOfClass:[NSString class]] ? row[@"version"] : nil);
+                NSString *createdAt = [row[@"created_at"] isKindOfClass:[NSString class]] ? row[@"created_at"] :
+                                      ([row[@"release_date"] isKindOfClass:[NSString class]] ? row[@"release_date"] : nil);
                 if (verStr.length) vEntry[@"version"] = verStr;
                 if (createdAt.length) vEntry[@"releaseDate"] = createdAt;
                 versionByExtId[@(extVal)] = vEntry;
@@ -649,28 +893,21 @@ static NSDictionary *MCPFetchVersionHistoryForApp(NSString *bundleIdInput,
         }
     }
 
-    // Also include installed app's current externalVersionIdentifier if known
-    uint64_t installedExtId = [installedInfo[@"installed_ext_vrs_id"] respondsToSelector:@selector(unsignedLongLongValue)]
-        ? [installedInfo[@"installed_ext_vrs_id"] unsignedLongLongValue] : 0;
-    NSString *installedVerStr = [installedInfo[@"installed_version"] isKindOfClass:[NSString class]]
-        ? installedInfo[@"installed_version"] : nil;
+    uint64_t installedExtId = [installedInfo[@"installed_ext_vrs_id"] unsignedLongLongValue];
+    NSString *installedVerStr = [installedInfo[@"installed_version"] isKindOfClass:[NSString class]] ? installedInfo[@"installed_version"] : nil;
     if (installedExtId > 0) {
         [orderedExtIds addObject:@(installedExtId)];
         NSMutableDictionary *vEntry = versionByExtId[@(installedExtId)] ?: [NSMutableDictionary dictionary];
         vEntry[@"appExtVrsId"] = [NSString stringWithFormat:@"%llu", installedExtId];
         vEntry[@"external_version_id"] = @(installedExtId);
-        if (!vEntry[@"version"] && installedVerStr.length) {
-            vEntry[@"version"] = installedVerStr;
-        }
+        if (!vEntry[@"version"] && installedVerStr.length) vEntry[@"version"] = installedVerStr;
         vEntry[@"is_installed"] = @YES;
         versionByExtId[@(installedExtId)] = vEntry;
     }
 
-    // Sort all discovered external version identifiers in ascending chronological build order
     NSArray<NSNumber *> *sortedExtIds = [[orderedExtIds array] sortedArrayUsingSelector:@selector(compare:)];
     NSString *latestStoreVersion = [trackMetadata[@"version"] isKindOfClass:[NSString class]] ? trackMetadata[@"version"] : nil;
     NSString *latestReleaseDate = [trackMetadata[@"release_date"] isKindOfClass:[NSString class]] ? trackMetadata[@"release_date"] : nil;
-
     NSMutableArray<NSDictionary *> *versionsList = [NSMutableArray arrayWithCapacity:sortedExtIds.count];
     for (NSUInteger i = 0; i < sortedExtIds.count; i++) {
         NSNumber *extNum = sortedExtIds[i];
@@ -686,9 +923,7 @@ static NSDictionary *MCPFetchVersionHistoryForApp(NSString *bundleIdInput,
             if (!entry[@"version"] && latestStoreVersion.length) entry[@"version"] = latestStoreVersion;
             if (!entry[@"releaseDate"] && latestReleaseDate.length) entry[@"releaseDate"] = latestReleaseDate;
         }
-        if (!entry[@"version"]) {
-            entry[@"version"] = [NSString stringWithFormat:@"build-%llu", extVal];
-        }
+        if (!entry[@"version"]) entry[@"version"] = [NSString stringWithFormat:@"build-%llu", extVal];
         [versionsList addObject:entry];
     }
 
@@ -705,7 +940,7 @@ static NSDictionary *MCPFetchVersionHistoryForApp(NSString *bundleIdInput,
     return out;
 }
 
-#pragma mark - Sandbox Container Snapshot & Restore (Downgrade Preservation)
+#pragma mark - Root Container Snapshot & Restore (Downgrade Preservation)
 
 static BOOL MCPRealDirectory(NSString *path) {
     struct stat st;
@@ -719,8 +954,7 @@ static BOOL MCPSetCopyOwner(NSString *root, uid_t uid, gid_t gid) {
             NSString *path = todo.lastObject;
             [todo removeLastObject];
             struct stat st;
-            if (lstat(path.fileSystemRepresentation, &st) ||
-                lchown(path.fileSystemRepresentation, uid, gid)) return NO;
+            if (lstat(path.fileSystemRepresentation, &st) || lchown(path.fileSystemRepresentation, uid, gid)) return NO;
             if (!S_ISDIR(st.st_mode)) continue;
             NSArray *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:path error:NULL];
             if (!names) return NO;
@@ -762,31 +996,24 @@ static BOOL MCPCopyDirectoryContentsRecursive(NSString *srcDir, NSString *dstDir
     return YES;
 }
 
-static NSString *MCPSnapshotAppDataContainer(NSString *bundleId, NSString *dataContainerPath) {
+static NSString *MCPSnapshotAppDataContainer(NSString *bundleId, NSString *dataContainerPath, NSString **outError) {
     if (!bundleId.length || !dataContainerPath.length) return nil;
     __block NSString *backupDir = nil;
-    MCPRunWithEffectiveUID(0, ^{
+    NSString *uidErr = nil;
+    BOOL ok = MCPRunWithEffectiveUIDEx(0, &uidErr, ^{
         NSFileManager *fm = [NSFileManager defaultManager];
         if (!MCPRealDirectory(dataContainerPath)) return;
-
-        NSString *workBase = @"/var/mobile/Library/Caches/ios-mcp-work";
-#ifdef MCP_ROOTHIDE
-        NSString *jbWorkBase = jbroot(workBase);
-        if (jbWorkBase.length > 0) workBase = jbWorkBase;
-#endif
+        NSString *workBase = MCPResolveJBPathLocal(@"/var/mobile/Library/Caches/ios-mcp-work");
         [fm createDirectoryAtPath:workBase withIntermediateDirectories:YES attributes:nil error:nil];
-        chmod(workBase.UTF8String, 0777);
-        chown(workBase.UTF8String, 501, 501);
+        chmod(workBase.fileSystemRepresentation, 0755);
+        chown(workBase.fileSystemRepresentation, 501, 501);
         NSString *workRoot = [workBase stringByAppendingPathComponent:@"appstore-backups"];
         [fm createDirectoryAtPath:workRoot withIntermediateDirectories:YES attributes:nil error:nil];
-        chmod(workRoot.UTF8String, 0777);
-        chown(workRoot.UTF8String, 501, 501);
-        if (!MCPRealDirectory(workRoot)) return;
-        NSString *dirName = NSUUID.UUID.UUIDString;
-        NSString *targetBackup = [workRoot stringByAppendingPathComponent:dirName];
+        chmod(workRoot.fileSystemRepresentation, 0755);
+        chown(workRoot.fileSystemRepresentation, 501, 501);
+        NSString *targetBackup = [workRoot stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         if (![fm createDirectoryAtPath:targetBackup withIntermediateDirectories:NO attributes:nil error:NULL]) return;
         BOOL copied = NO;
-
         for (NSString *sub in @[@"Documents", @"Library", @"tmp"]) {
             NSString *srcSub = [dataContainerPath stringByAppendingPathComponent:sub];
             NSString *dstSub = [targetBackup stringByAppendingPathComponent:sub];
@@ -807,13 +1034,15 @@ static NSString *MCPSnapshotAppDataContainer(NSString *bundleId, NSString *dataC
         if (copied) backupDir = targetBackup;
         else [fm removeItemAtPath:targetBackup error:NULL];
     });
+    if (!ok && outError) *outError = uidErr;
     return backupDir;
 }
 
-static BOOL MCPRestoreAppDataContainer(NSString *backupDir, NSString *newDataContainerPath) {
+static BOOL MCPRestoreAppDataContainer(NSString *backupDir, NSString *newDataContainerPath, NSString **outError) {
     if (!backupDir.length || !newDataContainerPath.length) return NO;
     __block BOOL restored = NO;
-    MCPRunWithEffectiveUID(0, ^{
+    NSString *uidErr = nil;
+    BOOL ok = MCPRunWithEffectiveUIDEx(0, &uidErr, ^{
         if (!MCPRealDirectory(backupDir) || !MCPRealDirectory(newDataContainerPath)) return;
         BOOL copied = NO;
         for (NSString *sub in @[@"Documents", @"Library", @"tmp"]) {
@@ -824,20 +1053,23 @@ static BOOL MCPRestoreAppDataContainer(NSString *backupDir, NSString *newDataCon
         }
         restored = copied;
     });
-    return restored;
+    if (!ok && outError) *outError = uidErr;
+    return ok && restored;
 }
 
-static BOOL MCPUninstallAppBundleOnly(NSString *bundleId) {
+static BOOL MCPUninstallAppBundleOnly(NSString *bundleId, NSString **outError) {
     if (!bundleId.length) return NO;
     MCPAppStoreLoadPrivateFrameworks();
     __block BOOL ok = NO;
-    MCPRunWithEffectiveUID(0, ^{
+    NSString *uidErr = nil;
+    MCPRunWithEffectiveUIDEx(0, &uidErr, ^{
         Class LSWorkspaceCls = objc_getClass("LSApplicationWorkspace");
-        id workspace = LSWorkspaceCls ? MCPMsgSend0(LSWorkspaceCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
+        id workspace = LSWorkspaceCls ? MCPMsg0(LSWorkspaceCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
         if (workspace) {
-            ok = MCPMsgSendBool2(workspace, NSSelectorFromString(@"uninstallApplication:withOptions:"), bundleId, @{});
+            ok = MCPMsgBool2(workspace, NSSelectorFromString(@"uninstallApplication:withOptions:"), bundleId, @{});
         }
     });
+    if (uidErr && outError) *outError = uidErr;
     if (ok) {
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10.0];
         while ([deadline timeIntervalSinceNow] > 0) {
@@ -849,88 +1081,7 @@ static BOOL MCPUninstallAppBundleOnly(NSString *bundleId) {
     return ok;
 }
 
-#pragma mark - Upgrade 38 & 39: Headless App Store Install & MuffinStore Downgrade Engine
-
-static NSDictionary *MCPQueryActiveStoreDownloads(void) {
-    MCPAppStoreLoadPrivateFrameworks();
-    __block NSMutableArray *asdJobs = [NSMutableArray array];
-    __block NSMutableArray *ssDownloads = [NSMutableArray array];
-    __block BOOL incomplete = NO;
-
-    MCPRunWithEffectiveUID(501, ^{
-        // 1. Check ASDJobManager
-        Class ASDJobManagerCls = objc_getClass("ASDJobManager");
-        Class ASDJobManagerOptionsCls = objc_getClass("ASDJobManagerOptions");
-        if (ASDJobManagerCls) {
-            id jobMgr = nil;
-            if (ASDJobManagerOptionsCls) {
-                id opts = [[ASDJobManagerOptionsCls alloc] init];
-                MCPMsgSendVoid1(opts, NSSelectorFromString(@"setPersistenceIdentifier:"), @"com.witchan.mcp-appstore");
-                SEL initOptsSel = NSSelectorFromString(@"initWithOptions:");
-                if ([ASDJobManagerCls instancesRespondToSelector:initOptsSel]) {
-                    jobMgr = MCPMsgSend1([ASDJobManagerCls alloc], initOptsSel, opts);
-                }
-            }
-            if (!jobMgr) jobMgr = [[ASDJobManagerCls alloc] init];
-            SEL getJobsSel = NSSelectorFromString(@"getJobsUsingBlock:");
-            if (jobMgr && [jobMgr respondsToSelector:getJobsSel]) {
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                NSMutableArray *pending = [NSMutableArray array];
-                __block BOOL valid = NO;
-                void (^jobsBlock)(NSArray *) = ^(NSArray *jobs) {
-                    if (![jobs isKindOfClass:NSArray.class]) {
-                        dispatch_semaphore_signal(sem);
-                        return;
-                    }
-                    valid = YES;
-                    for (id job in jobs) {
-                        NSMutableDictionary *jd = [NSMutableDictionary dictionary];
-                        id bid = MCPMsgSend0(job, NSSelectorFromString(@"bundleID"));
-                        if ([bid isKindOfClass:[NSString class]]) jd[@"bundle_id"] = bid;
-                        id pct = @(MCPMsgSendDouble0(job, NSSelectorFromString(@"percentComplete")));
-                        jd[@"percent_complete"] = isfinite([pct doubleValue]) ? pct : @0;
-                        id phase = @(MCPMsgSendInt64(job, NSSelectorFromString(@"phase")));
-                        jd[@"phase"] = phase;
-                        id pid = @(MCPMsgSendInt64(job, NSSelectorFromString(@"persistentID")));
-                        jd[@"job_id"] = pid;
-                        [pending addObject:jd];
-                    }
-                    dispatch_semaphore_signal(sem);
-                };
-                ((void (*)(id, SEL, id))objc_msgSend)(jobMgr, getJobsSel, jobsBlock);
-                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * (int64_t)NSEC_PER_SEC)) == 0 && valid)
-                    [asdJobs addObjectsFromArray:pending];
-                else incomplete = YES;
-            }
-        }
-
-        // 2. Check SSDownloadManager
-        Class SSDownloadManagerCls = objc_getClass("SSDownloadManager");
-        if (SSDownloadManagerCls) {
-            id dlMgr = MCPMsgSend0(SSDownloadManagerCls, NSSelectorFromString(@"softwareDownloadManager"));
-            NSArray *dls = MCPMsgSend0(dlMgr, NSSelectorFromString(@"downloads"));
-            if (dls && ![dls isKindOfClass:NSArray.class]) incomplete = YES;
-            dls = [dls isKindOfClass:NSArray.class] ? [dls copy] : nil;
-            for (id dl in dls) {
-                NSMutableDictionary *dd = [NSMutableDictionary dictionary];
-                id pct = @(MCPMsgSendDouble0(dl, NSSelectorFromString(@"percentComplete")));
-                dd[@"percent_complete"] = isfinite([pct doubleValue]) ? pct : @0;
-                id status = MCPMsgSend0(dl, NSSelectorFromString(@"downloadPhaseIdentifier"));
-                if ([status isKindOfClass:[NSString class]]) dd[@"phase"] = status;
-                id bid = MCPMsgSend1(dl, NSSelectorFromString(@"valueForProperty:"), @"bundle-id");
-                if ([bid isKindOfClass:[NSString class]]) dd[@"bundle_id"] = bid;
-                [ssDownloads addObject:dd];
-            }
-        }
-    });
-
-    return @{
-        @"query_incomplete": @(incomplete),
-        @"asd_jobs": asdJobs,
-        @"ss_downloads": ssDownloads,
-        @"active_count": @(asdJobs.count + ssDownloads.count)
-    };
-}
+#pragma mark - Store Download Queue Query / Resume / Cancel (+ IX Cleanup)
 
 static id MCPCreateASDJobManagerInstance(void) {
     Class ASDJobManagerCls = objc_getClass("ASDJobManager");
@@ -939,14 +1090,84 @@ static id MCPCreateASDJobManagerInstance(void) {
     id jobMgr = nil;
     if (ASDJobManagerOptionsCls) {
         id opts = [[ASDJobManagerOptionsCls alloc] init];
-        MCPMsgSendVoid1(opts, NSSelectorFromString(@"setPersistenceIdentifier:"), @"com.witchan.mcp-appstore");
+        MCPMsgVoid1(opts, NSSelectorFromString(@"setPersistenceIdentifier:"), @"com.witchan.mcp-appstore");
         SEL initOptsSel = NSSelectorFromString(@"initWithOptions:");
         if ([ASDJobManagerCls instancesRespondToSelector:initOptsSel]) {
-            jobMgr = MCPMsgSend1([ASDJobManagerCls alloc], initOptsSel, opts);
+            jobMgr = MCPMsg1([ASDJobManagerCls alloc], initOptsSel, opts);
         }
     }
     if (!jobMgr) jobMgr = [[ASDJobManagerCls alloc] init];
     return jobMgr;
+}
+
+static NSDictionary *MCPQueryActiveStoreDownloads(NSString *filterBundleId) {
+    MCPAppStoreLoadPrivateFrameworks();
+    __block NSMutableArray *asdJobs = [NSMutableArray array];
+    __block NSMutableArray *ssDownloads = [NSMutableArray array];
+    __block BOOL incomplete = NO;
+
+    MCPRunWithEffectiveUIDEx(501, NULL, ^{
+        id jobMgr = MCPCreateASDJobManagerInstance();
+        SEL getJobsSel = NSSelectorFromString(@"getJobsUsingBlock:");
+        if (jobMgr && [jobMgr respondsToSelector:getJobsSel]) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            NSMutableArray *pending = [NSMutableArray array];
+            __block BOOL valid = NO;
+            void (^jobsBlock)(NSArray *) = ^(NSArray *jobs) {
+                if (![jobs isKindOfClass:NSArray.class]) {
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
+                valid = YES;
+                for (id job in jobs) {
+                    id bid = MCPMsg0(job, NSSelectorFromString(@"bundleID"));
+                    if (filterBundleId.length && ![bid isEqual:filterBundleId]) continue;
+                    NSMutableDictionary *jd = [NSMutableDictionary dictionary];
+                    if ([bid isKindOfClass:[NSString class]]) jd[@"bundle_id"] = bid;
+                    double pct = MCPMsgDouble0(job, NSSelectorFromString(@"percentComplete"));
+                    jd[@"percent_complete"] = isfinite(pct) ? @(pct) : @0;
+                    jd[@"phase"] = @(MCPMsgInt64(job, NSSelectorFromString(@"phase")));
+                    jd[@"job_id"] = @(MCPMsgInt64(job, NSSelectorFromString(@"persistentID")));
+                    [pending addObject:jd];
+                }
+                dispatch_semaphore_signal(sem);
+            };
+            ((void (*)(id, SEL, id))objc_msgSend)(jobMgr, getJobsSel, jobsBlock);
+            if (MCPWaitForSemaphoreWithRunLoop(sem, 3.0) && valid) {
+                [asdJobs addObjectsFromArray:pending];
+            } else {
+                incomplete = YES;
+            }
+        }
+
+        Class SSDownloadManagerCls = objc_getClass("SSDownloadManager");
+        if (SSDownloadManagerCls) {
+            id dlMgr = MCPMsg0(SSDownloadManagerCls, NSSelectorFromString(@"softwareDownloadManager"));
+            NSArray *dls = MCPMsg0(dlMgr, NSSelectorFromString(@"downloads"));
+            if (dls && ![dls isKindOfClass:NSArray.class]) incomplete = YES;
+            dls = [dls isKindOfClass:NSArray.class] ? [dls copy] : nil;
+            for (id dl in dls) {
+                id bid = MCPMsg1(dl, NSSelectorFromString(@"valueForProperty:"), @"bundle-id");
+                if (filterBundleId.length && ![bid isEqual:filterBundleId]) continue;
+                NSMutableDictionary *dd = [NSMutableDictionary dictionary];
+                double pct = MCPMsgDouble0(dl, NSSelectorFromString(@"percentComplete"));
+                dd[@"percent_complete"] = isfinite(pct) ? @(pct) : @0;
+                id status = MCPMsg0(dl, NSSelectorFromString(@"downloadPhaseIdentifier"));
+                if ([status isKindOfClass:[NSString class]]) dd[@"phase"] = status;
+                if ([bid isKindOfClass:[NSString class]]) dd[@"bundle_id"] = bid;
+                [ssDownloads addObject:dd];
+            }
+        }
+    });
+
+    NSArray<NSString *> *ixPlaceholders = MCPListIXPlaceholders(filterBundleId);
+    return @{
+        @"query_incomplete": @(incomplete),
+        @"asd_jobs": asdJobs,
+        @"ss_downloads": ssDownloads,
+        @"ix_placeholders": ixPlaceholders,
+        @"active_count": @(asdJobs.count + ssDownloads.count + ixPlaceholders.count)
+    };
 }
 
 static NSDictionary *MCPResumeStoreDownloadsForApp(NSString *bundleId) {
@@ -954,7 +1175,7 @@ static NSDictionary *MCPResumeStoreDownloadsForApp(NSString *bundleId) {
     __block NSMutableArray *resumedJobIDs = [NSMutableArray array];
     __block NSUInteger resumedSSCount = 0;
 
-    MCPRunWithEffectiveUID(501, ^{
+    MCPRunWithEffectiveUIDEx(501, NULL, ^{
         id jobMgr = MCPCreateASDJobManagerInstance();
         SEL getJobsSel = NSSelectorFromString(@"getJobsUsingBlock:");
         SEL resumeJobsSel = NSSelectorFromString(@"resumeJobsWithIDs:completionBlock:");
@@ -962,24 +1183,19 @@ static NSDictionary *MCPResumeStoreDownloadsForApp(NSString *bundleId) {
             NSMutableArray *targetIDs = [NSMutableArray array];
             dispatch_semaphore_t getSem = dispatch_semaphore_create(0);
             void (^jobsBlock)(NSArray *) = ^(NSArray *jobs) {
-                if (![jobs isKindOfClass:NSArray.class]) {
-                    dispatch_semaphore_signal(getSem);
-                    return;
-                }
-                for (id job in jobs) {
-                    id bid = MCPMsgSend0(job, NSSelectorFromString(@"bundleID"));
-                    BOOL matches = !bundleId.length || ([bid isKindOfClass:NSString.class] && [bid isEqualToString:bundleId]);
-                    if (matches) {
-                        int64_t jid = MCPMsgSendInt64(job, NSSelectorFromString(@"persistentID"));
-                        if (jid != 0) [targetIDs addObject:@(jid)];
+                if ([jobs isKindOfClass:NSArray.class]) {
+                    for (id job in jobs) {
+                        id bid = MCPMsg0(job, NSSelectorFromString(@"bundleID"));
+                        if (!bundleId.length || ([bid isKindOfClass:NSString.class] && [bid isEqualToString:bundleId])) {
+                            int64_t jid = MCPMsgInt64(job, NSSelectorFromString(@"persistentID"));
+                            if (jid != 0) [targetIDs addObject:@(jid)];
+                        }
                     }
                 }
                 dispatch_semaphore_signal(getSem);
             };
             ((void (*)(id, SEL, id))objc_msgSend)(jobMgr, getJobsSel, jobsBlock);
-            long waited = dispatch_semaphore_wait(getSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
-
-            if (waited == 0 && targetIDs.count > 0 && [jobMgr respondsToSelector:resumeJobsSel]) {
+            if (MCPWaitForSemaphoreWithRunLoop(getSem, 3.0) && targetIDs.count > 0 && [jobMgr respondsToSelector:resumeJobsSel]) {
                 dispatch_semaphore_t resSem = dispatch_semaphore_create(0);
                 __block BOOL accepted = NO;
                 void (^compBlock)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
@@ -987,27 +1203,27 @@ static NSDictionary *MCPResumeStoreDownloadsForApp(NSString *bundleId) {
                     dispatch_semaphore_signal(resSem);
                 };
                 ((void (*)(id, SEL, id, id))objc_msgSend)(jobMgr, resumeJobsSel, targetIDs, compBlock);
-                if (dispatch_semaphore_wait(resSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC))) == 0 && accepted)
+                if (MCPWaitForSemaphoreWithRunLoop(resSem, 3.0) && accepted) {
                     [resumedJobIDs addObjectsFromArray:targetIDs];
+                }
             }
         }
 
         Class SSDownloadManagerCls = objc_getClass("SSDownloadManager");
         if (SSDownloadManagerCls) {
-            id dlMgr = MCPMsgSend0(SSDownloadManagerCls, NSSelectorFromString(@"softwareDownloadManager"));
-            NSArray *dls = MCPMsgSend0(dlMgr, NSSelectorFromString(@"downloads"));
+            id dlMgr = MCPMsg0(SSDownloadManagerCls, NSSelectorFromString(@"softwareDownloadManager"));
+            NSArray *dls = MCPMsg0(dlMgr, NSSelectorFromString(@"downloads"));
             dls = [dls isKindOfClass:NSArray.class] ? [dls copy] : nil;
             for (id dl in dls) {
-                id bid = MCPMsgSend1(dl, NSSelectorFromString(@"valueForProperty:"), @"bundle-id");
-                BOOL matches = !bundleId.length || ([bid isKindOfClass:NSString.class] && [bid isEqualToString:bundleId]);
-                if (!matches) continue;
+                id bid = MCPMsg1(dl, NSSelectorFromString(@"valueForProperty:"), @"bundle-id");
+                if (bundleId.length && ![bid isEqual:bundleId]) continue;
                 SEL resumeSel = NSSelectorFromString(@"resume");
                 SEL restartSel = NSSelectorFromString(@"restart");
                 if ([dl respondsToSelector:resumeSel]) {
-                    MCPMsgSendVoid0(dl, resumeSel);
+                    MCPMsgVoid0(dl, resumeSel);
                     resumedSSCount++;
                 } else if ([dl respondsToSelector:restartSel]) {
-                    MCPMsgSendVoid0(dl, restartSel);
+                    MCPMsgVoid0(dl, restartSel);
                     resumedSSCount++;
                 }
             }
@@ -1020,12 +1236,12 @@ static NSDictionary *MCPResumeStoreDownloadsForApp(NSString *bundleId) {
     };
 }
 
-static NSDictionary *MCPCancelStoreDownloadsForApp(NSString *bundleId) {
+static NSDictionary *MCPCancelStoreDownloadsForApp(NSString *bundleId, BOOL clearPlaceholders) {
     MCPAppStoreLoadPrivateFrameworks();
     __block NSMutableArray *canceledJobIDs = [NSMutableArray array];
     __block NSUInteger canceledSSCount = 0;
 
-    MCPRunWithEffectiveUID(501, ^{
+    MCPRunWithEffectiveUIDEx(501, NULL, ^{
         id jobMgr = MCPCreateASDJobManagerInstance();
         SEL getJobsSel = NSSelectorFromString(@"getJobsUsingBlock:");
         SEL cancelJobsSel = NSSelectorFromString(@"cancelJobsWithIDs:completionBlock:");
@@ -1033,24 +1249,19 @@ static NSDictionary *MCPCancelStoreDownloadsForApp(NSString *bundleId) {
             NSMutableArray *targetIDs = [NSMutableArray array];
             dispatch_semaphore_t getSem = dispatch_semaphore_create(0);
             void (^jobsBlock)(NSArray *) = ^(NSArray *jobs) {
-                if (![jobs isKindOfClass:NSArray.class]) {
-                    dispatch_semaphore_signal(getSem);
-                    return;
-                }
-                for (id job in jobs) {
-                    id bid = MCPMsgSend0(job, NSSelectorFromString(@"bundleID"));
-                    BOOL matches = !bundleId.length || ([bid isKindOfClass:NSString.class] && [bid isEqualToString:bundleId]);
-                    if (matches) {
-                        int64_t jid = MCPMsgSendInt64(job, NSSelectorFromString(@"persistentID"));
-                        if (jid != 0) [targetIDs addObject:@(jid)];
+                if ([jobs isKindOfClass:NSArray.class]) {
+                    for (id job in jobs) {
+                        id bid = MCPMsg0(job, NSSelectorFromString(@"bundleID"));
+                        if (!bundleId.length || ([bid isKindOfClass:NSString.class] && [bid isEqualToString:bundleId])) {
+                            int64_t jid = MCPMsgInt64(job, NSSelectorFromString(@"persistentID"));
+                            if (jid != 0) [targetIDs addObject:@(jid)];
+                        }
                     }
                 }
                 dispatch_semaphore_signal(getSem);
             };
             ((void (*)(id, SEL, id))objc_msgSend)(jobMgr, getJobsSel, jobsBlock);
-            long waited = dispatch_semaphore_wait(getSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)));
-
-            if (waited == 0 && targetIDs.count > 0 && [jobMgr respondsToSelector:cancelJobsSel]) {
+            if (MCPWaitForSemaphoreWithRunLoop(getSem, 3.0) && targetIDs.count > 0 && [jobMgr respondsToSelector:cancelJobsSel]) {
                 dispatch_semaphore_t canSem = dispatch_semaphore_create(0);
                 __block BOOL accepted = NO;
                 void (^compBlock)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
@@ -1058,26 +1269,23 @@ static NSDictionary *MCPCancelStoreDownloadsForApp(NSString *bundleId) {
                     dispatch_semaphore_signal(canSem);
                 };
                 ((void (*)(id, SEL, id, id))objc_msgSend)(jobMgr, cancelJobsSel, targetIDs, compBlock);
-                if (dispatch_semaphore_wait(canSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC))) == 0 && accepted)
+                if (MCPWaitForSemaphoreWithRunLoop(canSem, 4.0) && accepted) {
                     [canceledJobIDs addObjectsFromArray:targetIDs];
+                }
             }
         }
 
         Class SSDownloadManagerCls = objc_getClass("SSDownloadManager");
         if (SSDownloadManagerCls) {
-            id dlMgr = MCPMsgSend0(SSDownloadManagerCls, NSSelectorFromString(@"softwareDownloadManager"));
-            NSArray *dls = MCPMsgSend0(dlMgr, NSSelectorFromString(@"downloads"));
+            id dlMgr = MCPMsg0(SSDownloadManagerCls, NSSelectorFromString(@"softwareDownloadManager"));
+            NSArray *dls = MCPMsg0(dlMgr, NSSelectorFromString(@"downloads"));
             NSMutableArray *toCancel = [NSMutableArray array];
             dls = [dls isKindOfClass:NSArray.class] ? [dls copy] : nil;
             for (id dl in dls) {
-                id bid = MCPMsgSend1(dl, NSSelectorFromString(@"valueForProperty:"), @"bundle-id");
-                BOOL matches = !bundleId.length || ([bid isKindOfClass:NSString.class] && [bid isEqualToString:bundleId]);
-                if (!matches) continue;
+                id bid = MCPMsg1(dl, NSSelectorFromString(@"valueForProperty:"), @"bundle-id");
+                if (bundleId.length && ![bid isEqual:bundleId]) continue;
                 [toCancel addObject:dl];
-                SEL cancelSel = NSSelectorFromString(@"cancel");
-                if ([dl respondsToSelector:cancelSel]) {
-                    MCPMsgSendVoid0(dl, cancelSel);
-                }
+                MCPMsgVoid0(dl, NSSelectorFromString(@"cancel"));
             }
             SEL cancelDlsSel = NSSelectorFromString(@"cancelDownloads:completionBlock:");
             if (toCancel.count > 0 && dlMgr && [dlMgr respondsToSelector:cancelDlsSel]) {
@@ -1086,215 +1294,372 @@ static NSDictionary *MCPCancelStoreDownloadsForApp(NSString *bundleId) {
                     dispatch_semaphore_signal(canSem);
                 };
                 ((void (*)(id, SEL, id, id))objc_msgSend)(dlMgr, cancelDlsSel, toCancel, compBlock);
-                dispatch_semaphore_wait(canSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
+                MCPWaitForSemaphoreWithRunLoop(canSem, 4.0);
             }
             canceledSSCount = toCancel.count;
         }
     });
 
+    NSDictionary *ixRes = clearPlaceholders
+        ? MCPCancelIXPlaceholders(bundleId)
+        : @{@"cleared_ix_placeholders": @[], @"remaining_placeholders": MCPListIXPlaceholders(bundleId)};
+
     return @{
         @"canceled_asd_job_ids": canceledJobIDs,
-        @"canceled_ss_downloads": @(canceledSSCount)
+        @"canceled_ss_downloads": @(canceledSSCount),
+        @"cleared_ix_placeholders": ixRes[@"cleared_ix_placeholders"] ?: @[],
+        @"remaining_placeholders": ixRes[@"remaining_placeholders"] ?: @[],
+        @"ix_errors": ixRes[@"errors"] ?: @[]
     };
 }
 
-// Dispatch a single buyParameters transaction via ASDPurchaseManager & SSPurchaseRequest
+#pragma mark - Lane 1 Native Sub-Engines (SKUIItemStateCenter -> AMSPurchase -> ASDPurchaseManager)
+
+static NSDictionary *MCPTryPurchaseViaSKUI(uint64_t adamId,
+                                           NSString *bundleId,
+                                           uint64_t extVersionId,
+                                           NSString *buyParams,
+                                           NSTimeInterval timeoutSec) {
+    Class centerCls = objc_getClass("SKUIItemStateCenter");
+    Class itemCls = objc_getClass("SKUIItem");
+    Class offerCls = objc_getClass("SKUIItemOffer");
+    Class ctxCls = objc_getClass("SKUIClientContext");
+    if (!centerCls || !itemCls || !offerCls) {
+        return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"SKUIItemStateCenter", @"error": @"StoreKitUI classes unavailable"};
+    }
+
+    __block BOOL ok = NO;
+    __block BOOL timedOut = NO;
+    __block NSString *errStr = nil;
+
+    @try {
+        id center = MCPMsg0(centerCls, NSSelectorFromString(@"defaultCenter"));
+        if (!center) {
+            return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"SKUIItemStateCenter", @"error": @"SKUIItemStateCenter.defaultCenter returned nil"};
+        }
+        id clientCtx = ctxCls ? MCPMsg0(ctxCls, NSSelectorFromString(@"defaultContext")) : nil;
+
+        id offer = [[offerCls alloc] init];
+        MCPSetObjectIvarSafe(offer, "_actionParameters", buyParams);
+        MCPSetObjectIvarSafe(offer, "_confirmationText", @"GET");
+        if ([offer respondsToSelector:NSSelectorFromString(@"setActionParameters:")]) {
+            MCPMsgVoid1(offer, NSSelectorFromString(@"setActionParameters:"), buyParams);
+        }
+
+        id item = [[itemCls alloc] init];
+        Ivar idIvar = class_getInstanceVariable(itemCls, "_itemIdentifier");
+        if (idIvar) {
+            ptrdiff_t off = ivar_getOffset(idIvar);
+            *(int64_t *)((uint8_t *)(__bridge void *)item + off) = (int64_t)adamId;
+        }
+        MCPSetObjectIvarSafe(item, "_itemKindString", @"iosSoftware");
+        MCPSetObjectIvarSafe(item, "_itemOffer", offer);
+        if (bundleId.length) MCPSetObjectIvarSafe(item, "_bundleIdentifier", bundleId);
+        if (extVersionId > 0) MCPSetObjectIvarSafe(item, "_versionIdentifier", @(extVersionId));
+
+        SEL newPurchasesSel = NSSelectorFromString(@"_newPurchasesWithItems:");
+        SEL performSel = NSSelectorFromString(@"_performPurchases:hasBundlePurchase:withClientContext:completionBlock:");
+        SEL purchaseItemSel = NSSelectorFromString(@"purchaseItem:withClientContext:completionBlock:");
+
+        if ([center respondsToSelector:newPurchasesSel] && [center respondsToSelector:performSel]) {
+            id purchases = MCPMsg1(center, newPurchasesSel, @[item]);
+            if (purchases) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSError *skErr = nil;
+                void (^compBlock)(BOOL, NSError *) = ^(BOOL finished, NSError *err) {
+                    if (err) skErr = err;
+                    else if (!finished) skErr = [NSError errorWithDomain:@"SKUIErrorDomain" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"SKUI purchase returned finished=NO"}];
+                    dispatch_semaphore_signal(sem);
+                };
+                ((void (*)(id, SEL, id, BOOL, id, id))objc_msgSend)(center, performSel, purchases, NO, clientCtx, compBlock);
+                if (MCPWaitForSemaphoreWithRunLoop(sem, timeoutSec)) {
+                    if (!skErr) {
+                        ok = YES;
+                    } else {
+                        errStr = MCPDecodeStoreError(skErr);
+                    }
+                } else {
+                    timedOut = YES;
+                    errStr = [NSString stringWithFormat:@"SKUIItemStateCenter timed out after %.1fs", timeoutSec];
+                }
+            } else {
+                errStr = @"_newPurchasesWithItems: returned nil";
+            }
+        } else if ([center respondsToSelector:purchaseItemSel]) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSError *skErr = nil;
+            void (^compBlock)(id, NSError *) = ^(__unused id state, NSError *err) {
+                skErr = err;
+                dispatch_semaphore_signal(sem);
+            };
+            ((void (*)(id, SEL, id, id, id))objc_msgSend)(center, purchaseItemSel, item, clientCtx, compBlock);
+            if (MCPWaitForSemaphoreWithRunLoop(sem, timeoutSec)) {
+                if (!skErr) ok = YES;
+                else errStr = MCPDecodeStoreError(skErr);
+            } else {
+                timedOut = YES;
+                errStr = [NSString stringWithFormat:@"SKUIItemStateCenter timed out after %.1fs", timeoutSec];
+            }
+        } else {
+            errStr = @"SKUIItemStateCenter purchase selectors unavailable on this OS";
+        }
+    } @catch (NSException *ex) {
+        errStr = [NSString stringWithFormat:@"SKUI exception: %@", ex.reason ?: ex.name];
+    }
+
+    NSMutableDictionary *res = [NSMutableDictionary dictionary];
+    res[@"dispatched"] = @(ok);
+    res[@"timed_out"] = @(timedOut);
+    res[@"engine"] = @"SKUIItemStateCenter";
+    if (errStr.length) res[@"error"] = errStr;
+    return res;
+}
+
+static NSDictionary *MCPTryPurchaseViaAMS(uint64_t adamId,
+                                          NSString *bundleId,
+                                          NSString *buyParamsStr,
+                                          NSTimeInterval timeoutSec) {
+    (void)adamId; (void)bundleId;
+    Class amsBagCls = objc_getClass("AMSBag");
+    Class amsBuyParamsCls = objc_getClass("AMSBuyParams");
+    Class amsPurchaseCls = objc_getClass("AMSPurchase");
+    Class amsTaskCls = objc_getClass("AMSPurchaseTask");
+    Class amsQueueCls = objc_getClass("AMSPurchaseQueue");
+    Class amsQueueCfgCls = objc_getClass("AMSPurchaseQueueConfiguration");
+    Class acStoreCls = objc_getClass("ACAccountStore");
+
+    if (!amsBagCls || !amsBuyParamsCls || !amsPurchaseCls || (!amsTaskCls && !amsQueueCls)) {
+        return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"AMSPurchase", @"error": @"AppleMediaServices purchase classes unavailable"};
+    }
+
+    BOOL ok = NO;
+    BOOL timedOut = NO;
+    NSString *errStr = nil;
+
+    @try {
+        SEL bagSel = NSSelectorFromString(@"bagForProfile:profileVersion:");
+        id bag = [amsBagCls respondsToSelector:bagSel]
+            ? ((id (*)(id, SEL, id, id))objc_msgSend)(amsBagCls, bagSel, @"AppStore", @"1") : nil;
+        if (!bag) {
+            return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"AMSPurchase", @"error": @"AMSBag AppStore v1 unavailable"};
+        }
+
+        id acStore = acStoreCls ? MCPMsg0(acStoreCls, NSSelectorFromString(@"defaultStore")) : nil;
+        if (!acStore && acStoreCls) acStore = [[acStoreCls alloc] init];
+        id amsAccount = acStore ? MCPMsg0(acStore, NSSelectorFromString(@"ams_activeiTunesAccount")) : nil;
+
+        id buyParams = nil;
+        SEL bpWithStr = NSSelectorFromString(@"buyParamsWithString:");
+        SEL initWithStr = NSSelectorFromString(@"initWithString:");
+        if ([amsBuyParamsCls respondsToSelector:bpWithStr]) {
+            buyParams = MCPMsg1(amsBuyParamsCls, bpWithStr, buyParamsStr);
+        } else if ([amsBuyParamsCls instancesRespondToSelector:initWithStr]) {
+            buyParams = MCPMsg1([amsBuyParamsCls alloc], initWithStr, buyParamsStr);
+        }
+        if (!buyParams) {
+            return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"AMSPurchase", @"error": @"Failed to construct AMSBuyParams"};
+        }
+
+        SEL initPurchSel = NSSelectorFromString(@"initWithPurchaseType:buyParams:");
+        id purchase = [amsPurchaseCls instancesRespondToSelector:initPurchSel]
+            ? ((id (*)(id, SEL, NSInteger, id))objc_msgSend)([amsPurchaseCls alloc], initPurchSel, 0, buyParams)
+            : nil;
+        if (!purchase) {
+            return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"AMSPurchase", @"error": @"Failed to construct AMSPurchase"};
+        }
+        if (amsAccount) MCPMsgVoid1(purchase, NSSelectorFromString(@"setAccount:"), amsAccount);
+        MCPMsgVoidBool(purchase, NSSelectorFromString(@"setRequiresAccount:"), YES);
+        MCPMsgVoidBool(purchase, NSSelectorFromString(@"setUserInitiated:"), YES);
+        MCPMsgVoid1(purchase, NSSelectorFromString(@"setCallerBundleId:"), @"com.witchan.mcp-appstore");
+
+        id promise = nil;
+        if (amsTaskCls) {
+            SEL initTaskSel = NSSelectorFromString(@"initWithPurchase:bag:");
+            id task = [amsTaskCls instancesRespondToSelector:initTaskSel]
+                ? MCPMsg2([amsTaskCls alloc], initTaskSel, purchase, bag) : nil;
+            if (task) promise = MCPMsg0(task, NSSelectorFromString(@"performPurchase"));
+        }
+        if (!promise && amsQueueCls && amsQueueCfgCls) {
+            SEL initCfgSel = NSSelectorFromString(@"initWithBag:");
+            id qcfg = [amsQueueCfgCls instancesRespondToSelector:initCfgSel]
+                ? MCPMsg1([amsQueueCfgCls alloc], initCfgSel, bag) : [[amsQueueCfgCls alloc] init];
+            SEL initQSel = NSSelectorFromString(@"initWithConfiguration:");
+            id queue = [amsQueueCls instancesRespondToSelector:initQSel]
+                ? MCPMsg1([amsQueueCls alloc], initQSel, qcfg) : nil;
+            SEL enqSel = NSSelectorFromString(@"enquePurchases:");
+            if (queue && [queue respondsToSelector:enqSel]) {
+                promise = MCPMsg1(queue, enqSel, @[purchase]);
+            }
+        }
+
+        SEL addFinishSel = NSSelectorFromString(@"addFinishBlock:");
+        if (promise && [promise respondsToSelector:addFinishSel]) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSError *amsErr = nil;
+            void (^finishBlk)(id, NSError *) = ^(__unused id result, NSError *error) {
+                amsErr = error;
+                dispatch_semaphore_signal(sem);
+            };
+            ((void (*)(id, SEL, id))objc_msgSend)(promise, addFinishSel, finishBlk);
+            if (MCPWaitForSemaphoreWithRunLoop(sem, timeoutSec)) {
+                if (!amsErr) ok = YES;
+                else errStr = MCPDecodeStoreError(amsErr);
+            } else {
+                timedOut = YES;
+                errStr = [NSString stringWithFormat:@"AMSPurchase timed out after %.1fs", timeoutSec];
+            }
+        } else {
+            errStr = @"AMSPurchase promise unavailable";
+        }
+    } @catch (NSException *ex) {
+        errStr = [NSString stringWithFormat:@"AMS exception: %@", ex.reason ?: ex.name];
+    }
+
+    NSMutableDictionary *res = [NSMutableDictionary dictionary];
+    res[@"dispatched"] = @(ok);
+    res[@"timed_out"] = @(timedOut);
+    res[@"engine"] = @"AMSPurchase";
+    if (errStr.length) res[@"error"] = errStr;
+    return res;
+}
+
+static NSDictionary *MCPTryPurchaseViaASD(uint64_t adamId,
+                                          NSString *bundleId,
+                                          NSString *buyParams,
+                                          NSString *pricingParams,
+                                          NSNumber *accountDSID,
+                                          NSTimeInterval timeoutSec) {
+    Class ASDPurchaseCls = objc_getClass("ASDPurchase");
+    Class ASDPurchaseManagerCls = objc_getClass("ASDPurchaseManager");
+    if (!ASDPurchaseCls || !ASDPurchaseManagerCls) {
+        return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"ASDPurchaseManager", @"error": @"AppStoreDaemon purchase classes unavailable"};
+    }
+
+    id asdPurchase = [[ASDPurchaseCls alloc] init];
+    MCPMsgVoid1(asdPurchase, NSSelectorFromString(@"setBuyParameters:"), buyParams);
+    MCPMsgVoid1(asdPurchase, NSSelectorFromString(@"setItemID:"), @(adamId));
+    if (bundleId.length > 0) MCPMsgVoid1(asdPurchase, NSSelectorFromString(@"setBundleID:"), bundleId);
+    if (accountDSID) MCPMsgVoid1(asdPurchase, NSSelectorFromString(@"setAccountIdentifier:"), accountDSID);
+    MCPMsgVoidBool(asdPurchase, NSSelectorFromString(@"setCreatesJobs:"), YES);
+    BOOL isRedownload = [pricingParams isEqualToString:@"STDRDL"];
+    MCPMsgVoidBool(asdPurchase, NSSelectorFromString(@"setIsRedownload:"), isRedownload);
+    if (isRedownload) MCPMsgVoidBool(asdPurchase, NSSelectorFromString(@"setIgnoresForcedPasswordRestriction:"), YES);
+
+    id mgr = MCPMsg0(ASDPurchaseManagerCls, NSSelectorFromString(@"sharedManager"));
+    SEL procSel = NSSelectorFromString(@"processPurchase:withResponseHandler:");
+    if (!mgr || ![mgr respondsToSelector:procSel]) {
+        return @{@"dispatched": @NO, @"timed_out": @NO, @"engine": @"ASDPurchaseManager", @"error": @"ASDPurchaseManager.processPurchase unavailable"};
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSError *asdErr = nil;
+    void (^handler)(id, NSError *) = ^(id resp, NSError *err) {
+        if (err) {
+            asdErr = err;
+        } else if (resp) {
+            NSError *rErr = MCPMsg0(resp, NSSelectorFromString(@"error"));
+            if (rErr) asdErr = rErr;
+        }
+        dispatch_semaphore_signal(sem);
+    };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(mgr, procSel, asdPurchase, handler);
+
+    if (!MCPWaitForSemaphoreWithRunLoop(sem, timeoutSec)) {
+        // NEVER fake awaiting_auth success on timeout!
+        return @{
+            @"dispatched": @NO,
+            @"timed_out": @YES,
+            @"engine": @"ASDPurchaseManager",
+            @"error": [NSString stringWithFormat:@"ASDPurchaseManager timed out after %.1fs", timeoutSec]
+        };
+    }
+
+    if (asdErr) {
+        return @{
+            @"dispatched": @NO,
+            @"timed_out": @NO,
+            @"engine": @"ASDPurchaseManager",
+            @"error_domain": asdErr.domain ?: @"",
+            @"error_code": @(asdErr.code),
+            @"error": MCPDecodeStoreError(asdErr)
+        };
+    }
+    return @{@"dispatched": @YES, @"timed_out": @NO, @"engine": @"ASDPurchaseManager"};
+}
+
+// Strict Lane 1 sub-engine order: 1. SKUIItemStateCenter -> 2. AMSPurchase -> 3. ASDPurchaseManager
 static NSDictionary *MCPDispatchPurchaseTransactionEx(uint64_t adamId,
                                                       NSString *bundleId,
                                                       uint64_t extVersionId,
                                                       NSString *pricingParams,
                                                       NSNumber *accountDSID,
-                                                      BOOL preferASD) {
+                                                      NSTimeInterval perEngineTimeoutSec) {
     MCPAppStoreLoadPrivateFrameworks();
-
-    static uint32_t sClientBuySeq = 1;
-    uint32_t buySeq = sClientBuySeq++;
+    uint64_t buySeq = MCPGenerateClientBuyId();
+    NSString *effectivePricing = pricingParams.length ? pricingParams : @"STDQ";
     NSString *buyParams = [NSString stringWithFormat:
-        @"productType=C&price=0&salableAdamId=%llu&pricingParameters=%@&clientBuyId=%u&installedVersionKronos=0%@",
+        @"productType=C&price=0&salableAdamId=%llu&pricingParameters=%@&installed=0&trolled=1&clientBuyId=%llu%@",
         adamId,
-        pricingParams ?: @"STDQ",
+        effectivePricing,
         buySeq,
         extVersionId > 0 ? [NSString stringWithFormat:@"&appExtVrsId=%llu", extVersionId] : @""];
 
-    __block BOOL dispatchedOK = NO;
-    __block NSString *engineUsed = @"none";
-    __block NSString *lastError = nil;
+    __block NSMutableArray<NSDictionary *> *attempts = [NSMutableArray array];
+    __block NSDictionary *winning = nil;
+    __block BOOL anyTimedOut = NO;
+    __block BOOL sawIXConflict = NO;
+    NSTimeInterval engineTimeout = MAX(5.0, MIN(perEngineTimeoutSec, 30.0));
 
-    MCPRunWithEffectiveUID(501, ^{
-        void (^tryASD)(void) = ^{
-            if (dispatchedOK) return;
-            Class ASDPurchaseCls = objc_getClass("ASDPurchase");
-            Class ASDPurchaseManagerCls = objc_getClass("ASDPurchaseManager");
-            if (!ASDPurchaseCls || !ASDPurchaseManagerCls) return;
+    MCPRunWithEffectiveUIDEx(501, NULL, ^{
+        // Sub-engine 1: SKUIItemStateCenter (MuffinStore)
+        NSDictionary *skRes = MCPTryPurchaseViaSKUI(adamId, bundleId, extVersionId, buyParams, engineTimeout);
+        [attempts addObject:skRes];
+        if ([skRes[@"dispatched"] boolValue]) { winning = skRes; return; }
+        if ([skRes[@"timed_out"] boolValue]) anyTimedOut = YES;
 
-            id asdPurchase = [[ASDPurchaseCls alloc] init];
-            MCPMsgSendVoid1(asdPurchase, NSSelectorFromString(@"setBuyParameters:"), buyParams);
-            MCPMsgSendVoid1(asdPurchase, NSSelectorFromString(@"setItemID:"), @(adamId));
-            if (bundleId.length > 0) {
-                MCPMsgSendVoid1(asdPurchase, NSSelectorFromString(@"setBundleID:"), bundleId);
-            }
-            if (accountDSID) {
-                MCPMsgSendVoid1(asdPurchase, NSSelectorFromString(@"setAccountIdentifier:"), accountDSID);
-            }
-            MCPMsgSendVoidBool(asdPurchase, NSSelectorFromString(@"setCreatesJobs:"), YES);
-            BOOL isRedownload = [pricingParams isEqualToString:@"STDRDL"];
-            MCPMsgSendVoidBool(asdPurchase, NSSelectorFromString(@"setIsRedownload:"), isRedownload);
-            if (isRedownload) {
-                MCPMsgSendVoidBool(asdPurchase, NSSelectorFromString(@"setIgnoresForcedPasswordRestriction:"), YES);
-            }
+        // Sub-engine 2: AMSPurchase / AMSPurchaseQueue
+        NSDictionary *amsRes = MCPTryPurchaseViaAMS(adamId, bundleId, buyParams, engineTimeout);
+        [attempts addObject:amsRes];
+        if ([amsRes[@"dispatched"] boolValue]) { winning = amsRes; return; }
+        if ([amsRes[@"timed_out"] boolValue]) anyTimedOut = YES;
 
-            id mgr = MCPMsgSend0(ASDPurchaseManagerCls, NSSelectorFromString(@"sharedManager"));
-            SEL procSel = NSSelectorFromString(@"processPurchase:withResponseHandler:");
-            if (mgr && [mgr respondsToSelector:procSel]) {
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                __block NSError *asdErr = nil;
-                void (^handler)(id, NSError *) = ^(id resp, NSError *err) {
-                    if (err) {
-                        asdErr = err;
-                    } else if (resp) {
-                        NSError *rErr = MCPMsgSend0(resp, NSSelectorFromString(@"error"));
-                        if (rErr) asdErr = rErr;
-                    }
-                    dispatch_semaphore_signal(sem);
-                };
-                ((void (*)(id, SEL, id, id))objc_msgSend)(mgr, procSel, asdPurchase, handler);
-                long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
-                if (waitRc == 0 && !asdErr) {
-                    dispatchedOK = YES;
-                    engineUsed = @"ASDPurchaseManager";
-                    lastError = nil;
-                } else if (waitRc != 0) {
-                    // Completion handler has not fired yet because StoreKit/AuthKit is awaiting user sign-in or dialog confirmation.
-                    // Do not spawn a duplicate SSPurchaseRequest while the ASD transaction is in flight.
-                    dispatchedOK = YES;
-                    engineUsed = @"ASDPurchaseManager(awaiting_auth)";
-                    lastError = nil;
-                } else {
-                    lastError = asdErr.localizedDescription;
-                }
-            }
-        };
-
-        void (^trySS)(void) = ^{
-            if (dispatchedOK) return;
-            Class SSPurchaseCls = objc_getClass("SSPurchase");
-            Class SSPurchaseRequestCls = objc_getClass("SSPurchaseRequest");
-            if (!SSPurchaseCls || !SSPurchaseRequestCls) return;
-
-            id purchase = [[SSPurchaseCls alloc] init];
-            MCPMsgSendVoid1(purchase, NSSelectorFromString(@"setBuyParameters:"), buyParams);
-            MCPMsgSendVoid1(purchase, NSSelectorFromString(@"setItemIdentifier:"), @(adamId));
-            if (accountDSID) {
-                MCPMsgSendVoid1(purchase, NSSelectorFromString(@"setAccountIdentifier:"), accountDSID);
-            }
-            if ([pricingParams isEqualToString:@"STDRDL"]) {
-                MCPMsgSendVoidBool(purchase, NSSelectorFromString(@"setIgnoresForcedPasswordRestriction:"), YES);
-            }
-            MCPMsgSendVoidBool(purchase, NSSelectorFromString(@"setCreatesDownloads:"), YES);
-            MCPMsgSendVoidBool(purchase, NSSelectorFromString(@"setBackgroundPurchase:"), YES);
-
-            Class SSDownloadPolicyCls = objc_getClass("SSDownloadPolicy");
-            if (SSDownloadPolicyCls) {
-                SEL initPolicySel = NSSelectorFromString(@"initWithDownloadKind:URLBagType:");
-                if ([SSDownloadPolicyCls instancesRespondToSelector:initPolicySel]) {
-                    id policy = ((id (*)(id, SEL, id, int64_t))objc_msgSend)([SSDownloadPolicyCls alloc], initPolicySel, @"software", 0);
-                    if (policy) MCPMsgSendVoid1(purchase, NSSelectorFromString(@"setDownloadPolicy:"), policy);
-                }
-            }
-
-            SEL initPurchasesSel = NSSelectorFromString(@"initWithPurchases:");
-            id req = [SSPurchaseRequestCls instancesRespondToSelector:initPurchasesSel]
-                ? MCPMsgSend1([SSPurchaseRequestCls alloc], initPurchasesSel, @[purchase])
-                : nil;
-            if (!req) return;
-
-            MCPMsgSendVoidBool(req, NSSelectorFromString(@"setBackgroundRequest:"), YES);
-            MCPMsgSendVoidBool(req, NSSelectorFromString(@"setCreatesDownloads:"), YES);
-
-            SEL startRespSel = NSSelectorFromString(@"startWithPurchaseResponseBlock:completionBlock:");
-            SEL startBlkSel = NSSelectorFromString(@"startWithPurchaseBlock:completionBlock:");
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block NSError *ssErr = nil;
-
-            if ([req respondsToSelector:startRespSel]) {
-                void (^respBlock)(id) = ^(id response) {
-                    NSError *rErr = MCPMsgSend0(response, NSSelectorFromString(@"error"));
-                    if (rErr) ssErr = rErr;
-                };
-                void (^compBlock)(NSError *) = ^(NSError *error) {
-                    if (error && !ssErr) ssErr = error;
-                    dispatch_semaphore_signal(sem);
-                };
-                ((void (*)(id, SEL, id, id))objc_msgSend)(req, startRespSel, respBlock, compBlock);
-                long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
-                if (waitRc == 0 && !ssErr) {
-                    dispatchedOK = YES;
-                    engineUsed = @"SSPurchaseRequest";
-                    lastError = nil;
-                } else if (waitRc != 0) {
-                    dispatchedOK = YES;
-                    engineUsed = @"SSPurchaseRequest(awaiting_auth)";
-                    lastError = nil;
-                } else {
-                    lastError = ssErr.localizedDescription;
-                }
-            } else if ([req respondsToSelector:startBlkSel]) {
-                void (^pBlock)(id, NSError *) = ^(__unused id p, NSError *error) {
-                    if (error) ssErr = error;
-                };
-                void (^compBlock)(NSError *) = ^(NSError *error) {
-                    if (error && !ssErr) ssErr = error;
-                    dispatch_semaphore_signal(sem);
-                };
-                ((void (*)(id, SEL, id, id))objc_msgSend)(req, startBlkSel, pBlock, compBlock);
-                long waitRc = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
-                if (waitRc == 0 && !ssErr) {
-                    dispatchedOK = YES;
-                    engineUsed = @"SSPurchaseRequest";
-                    lastError = nil;
-                } else if (waitRc != 0) {
-                    dispatchedOK = YES;
-                    engineUsed = @"SSPurchaseRequest(awaiting_auth)";
-                    lastError = nil;
-                } else {
-                    lastError = ssErr.localizedDescription;
-                }
-            }
-        };
-
-        if (preferASD) {
-            tryASD();
-            trySS();
-        } else {
-            trySS();
-            tryASD();
+        // Sub-engine 3: ASDPurchaseManager (fixed buyParams + real error decoding)
+        NSDictionary *asdRes = MCPTryPurchaseViaASD(adamId, bundleId, buyParams, effectivePricing, accountDSID, engineTimeout);
+        [attempts addObject:asdRes];
+        if ([asdRes[@"dispatched"] boolValue]) { winning = asdRes; return; }
+        if ([asdRes[@"timed_out"] boolValue]) anyTimedOut = YES;
+        if ([asdRes[@"error_domain"] isEqualToString:@"IXErrorDomain"] && [asdRes[@"error_code"] integerValue] == 29) {
+            sawIXConflict = YES;
         }
     });
 
-    NSMutableDictionary *res = [NSMutableDictionary dictionary];
-    res[@"dispatched"] = @(dispatchedOK);
-    res[@"engine"] = engineUsed;
-    res[@"buy_parameters"] = buyParams;
-    res[@"pricing_parameters"] = pricingParams ?: @"STDQ";
-    if (lastError.length) res[@"error"] = lastError;
-    return res;
+    if (winning) {
+        return @{
+            @"dispatched": @YES,
+            @"timed_out": @NO,
+            @"engine": winning[@"engine"] ?: @"unknown",
+            @"buy_parameters": buyParams,
+            @"client_buy_id": [NSString stringWithFormat:@"%llu", buySeq],
+            @"pricing_parameters": effectivePricing,
+            @"attempts": attempts
+        };
+    }
+
+    NSString *lastErr = attempts.lastObject[@"error"] ?: @"All Lane 1 purchase engines failed";
+    return @{
+        @"dispatched": @NO,
+        @"timed_out": @(anyTimedOut),
+        @"ix_conflict": @(sawIXConflict),
+        @"engine": @"none",
+        @"buy_parameters": buyParams,
+        @"client_buy_id": [NSString stringWithFormat:@"%llu", buySeq],
+        @"pricing_parameters": effectivePricing,
+        @"error": lastErr,
+        @"attempts": attempts
+    };
 }
 
-static BOOL MCPAppStoreIsAuthPromptActiveOnScreen(void) {
-    struct stat st;
-    time_t now = time(NULL);
-    const char *rawFlag = "/var/mobile/Library/Caches/ios-mcp-work/appstore-auth-active.flag";
-    if (stat(rawFlag, &st) == 0 && (now - st.st_mtime) < 15) {
-        return YES;
-    }
-#ifdef MCP_ROOTHIDE
-    NSString *jbFlag = jbroot(@"/var/mobile/Library/Caches/ios-mcp-work/appstore-auth-active.flag");
-    if (jbFlag.length && stat(jbFlag.fileSystemRepresentation, &st) == 0 && (now - st.st_mtime) < 15) {
-        return YES;
-    }
-#endif
-    return NO;
-}
+#pragma mark - Install & Downgrade State Machine (12s 0%-Stall Watchdog + IX Cleanup)
 
 static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDowngradeOp, NSString **outError) {
     if (outError) *outError = nil;
@@ -1309,11 +1674,14 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
     NSString *country = [req[@"country"] isKindOfClass:[NSString class]] ? req[@"country"] : @"US";
     BOOL waitForInstall = (req[@"wait_for_install"] == nil) ? YES : [req[@"wait_for_install"] boolValue];
     BOOL preserveData = (req[@"preserve_data"] == nil) ? YES : [req[@"preserve_data"] boolValue];
+    BOOL authSheetActive = [req[@"auth_sheet_active"] boolValue];
     double timeoutSec = [req[@"timeout"] respondsToSelector:@selector(doubleValue)] ? [req[@"timeout"] doubleValue] : 120.0;
+    double stallTimeoutSec = [req[@"stall_timeout_sec"] respondsToSelector:@selector(doubleValue)] ? [req[@"stall_timeout_sec"] doubleValue] : MCP_AS_DEFAULT_STALL_SEC;
     if (timeoutSec < 10.0) timeoutSec = 10.0;
     if (timeoutSec > 300.0) timeoutSec = 300.0;
+    if (stallTimeoutSec < 5.0) stallTimeoutSec = 5.0;
+    if (stallTimeoutSec > 60.0) stallTimeoutSec = 60.0;
 
-    // Resolve version history & app metadata
     NSString *histErr = nil;
     NSDictionary *historyInfo = MCPFetchVersionHistoryForApp(bundleId, adamId, country, &histErr);
     if (!historyInfo) {
@@ -1322,17 +1690,13 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
     }
 
     adamId = [historyInfo[@"adam_id"] unsignedLongLongValue];
-    if (!bundleId.length && [historyInfo[@"bundle_id"] isKindOfClass:[NSString class]]) {
-        bundleId = historyInfo[@"bundle_id"];
-    }
+    if (!bundleId.length && [historyInfo[@"bundle_id"] isKindOfClass:[NSString class]]) bundleId = historyInfo[@"bundle_id"];
     NSArray<NSDictionary *> *versions = [historyInfo[@"versions"] isKindOfClass:[NSArray class]] ? historyInfo[@"versions"] : @[];
     NSDictionary *beforeInstallInfo = [historyInfo[@"installed_info"] isKindOfClass:[NSDictionary class]] ? historyInfo[@"installed_info"] : @{};
     BOOL wasInstalled = [beforeInstallInfo[@"installed"] boolValue];
-    uint64_t beforeExtId = [beforeInstallInfo[@"installed_ext_vrs_id"] respondsToSelector:@selector(unsignedLongLongValue)]
-        ? [beforeInstallInfo[@"installed_ext_vrs_id"] unsignedLongLongValue] : 0;
+    uint64_t beforeExtId = [beforeInstallInfo[@"installed_ext_vrs_id"] unsignedLongLongValue];
     NSString *beforeVersion = [beforeInstallInfo[@"installed_version"] isKindOfClass:[NSString class]] ? beforeInstallInfo[@"installed_version"] : nil;
 
-    // Resolve targetExtId from targetVersion when downgrading or pinning a specific version
     NSString *resolvedTargetVersionString = targetVersion;
     BOOL wantsPrevious = targetVersion.length
         ? [@[@"previous", @"n-1", @"prev"] containsObject:targetVersion.lowercaseString]
@@ -1347,7 +1711,6 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
         if ([lowVer isEqualToString:@"previous"] || [lowVer isEqualToString:@"n-1"] || [lowVer isEqualToString:@"prev"]) {
             if (versions.count >= 2) {
                 NSDictionary *prevEntry = versions[versions.count - 2];
-                // If current installed version is earlier than latest, find the entry immediately preceding beforeExtId
                 if (beforeExtId > 0) {
                     for (NSUInteger i = 1; i < versions.count; i++) {
                         if ([versions[i][@"external_version_id"] unsignedLongLongValue] == beforeExtId) {
@@ -1361,12 +1724,10 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
             }
         } else if ([lowVer isEqualToString:@"oldest"] || [lowVer isEqualToString:@"first"]) {
             if (versions.count >= 1) {
-                NSDictionary *firstEntry = versions.firstObject;
-                targetExtId = [firstEntry[@"external_version_id"] unsignedLongLongValue];
-                resolvedTargetVersionString = firstEntry[@"version"];
+                targetExtId = [versions.firstObject[@"external_version_id"] unsignedLongLongValue];
+                resolvedTargetVersionString = versions.firstObject[@"version"];
             }
         } else {
-            // Exact semantic version match, or numeric appExtVrsId passed in `version`
             for (NSDictionary *vEntry in [versions reverseObjectEnumerator]) {
                 NSString *vStr = [vEntry[@"version"] isKindOfClass:[NSString class]] ? vEntry[@"version"] : @"";
                 NSString *eStr = [vEntry[@"appExtVrsId"] isKindOfClass:[NSString class]] ? vEntry[@"appExtVrsId"] : @"";
@@ -1377,28 +1738,20 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
                 }
             }
             if (targetExtId == 0) {
-                // Check if targetVersion is a raw numeric appExtVrsId not in catalog
                 const char *digits = targetVersion.UTF8String;
                 char *end = NULL;
                 errno = 0;
                 uint64_t parsedNum = digits ? strtoull(digits, &end, 10) : 0;
-                if (digits && *digits >= '0' && *digits <= '9' && end && !*end &&
-                    errno != ERANGE && parsedNum > 100000 &&
-                    (NSUInteger)(end - digits) == [targetVersion lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+                if (digits && *digits >= '0' && *digits <= '9' && end && !*end && errno != ERANGE && parsedNum > 100000) {
                     targetExtId = parsedNum;
                 }
             }
         }
-
         if (targetExtId == 0) {
-            if (outError) {
-                *outError = [NSString stringWithFormat:@"Could not find appExtVrsId for version '%@' (available versions: %lu)",
-                             targetVersion, (unsigned long)versions.count];
-            }
+            if (outError) *outError = [NSString stringWithFormat:@"Could not find appExtVrsId for version '%@'", targetVersion];
             return nil;
         }
     } else if (targetExtId == 0 && isDowngradeOp) {
-        // Default downgrade target when neither version nor app_ext_vrs_id was specified: N-1
         if (versions.count >= 2) {
             NSDictionary *prevEntry = versions[versions.count - 2];
             if (beforeExtId > 0) {
@@ -1424,14 +1777,15 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
         }
     }
 
-    // Snapshot sandbox DataContainer before downgrade if already installed
+    // Root container snapshot before downgrade
     NSString *sandboxBackupPath = nil;
     NSString *beforeDataContainer = [beforeInstallInfo[@"data_container_path"] isKindOfClass:[NSString class]]
         ? beforeInstallInfo[@"data_container_path"] : nil;
     if (wasInstalled && preserveData && (isDowngradeOp || targetExtId > 0)) {
-        sandboxBackupPath = MCPSnapshotAppDataContainer(bundleId, beforeDataContainer);
+        NSString *snapErr = nil;
+        sandboxBackupPath = MCPSnapshotAppDataContainer(bundleId, beforeDataContainer, &snapErr);
         if (!sandboxBackupPath.length) {
-            if (outError) *outError = @"Cannot verify data snapshot. Version change stopped.";
+            if (outError) *outError = snapErr ?: @"root_required or container snapshot failed; version change stopped";
             return nil;
         }
     }
@@ -1440,77 +1794,68 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
     NSDictionary *accountInfo = MCPResolveActiveStoreAccount(&ssAccountObj);
     NSNumber *accountDSID = [accountInfo[@"dsid"] isKindOfClass:[NSNumber class]] ? accountInfo[@"dsid"] : nil;
 
-    // Order of pricingParameters: STDRDL first if already installed or downgrading, then STDQ fallback
     NSString *explicitPricing = [req[@"pricing_parameters"] isKindOfClass:[NSString class]] ? req[@"pricing_parameters"] : nil;
     NSArray<NSString *> *pricingOrder = explicitPricing.length
         ? @[explicitPricing]
         : ((wasInstalled || isDowngradeOp) ? @[@"STDRDL", @"STDQ"] : @[@"STDQ", @"STDRDL"]);
 
-    // Clear any pre-existing stalled 0% download jobs for this bundleId before starting a fresh purchase,
-    // unless an Apple Account authentication prompt is currently active on screen.
+    // Pre-clean any stranded 0% jobs or IX placeholders for this bundle
     NSMutableArray<NSDictionary *> *recoveryEvents = [NSMutableArray array];
-    NSDictionary *initialDlState = MCPQueryActiveStoreDownloads();
-    if (!MCPAppStoreIsAuthPromptActiveOnScreen() && [initialDlState[@"active_count"] integerValue] > 0) {
-        BOOL hasStuckZeroForBundle = NO;
-        for (NSDictionary *j in initialDlState[@"asd_jobs"]) {
-            NSString *jBid = [j[@"bundle_id"] isKindOfClass:[NSString class]] ? j[@"bundle_id"] : nil;
-            double pct = [j[@"percent_complete"] respondsToSelector:@selector(doubleValue)] ? [j[@"percent_complete"] doubleValue] : 0.0;
-            if ((bundleId.length && [jBid isEqualToString:bundleId]) && pct <= 0.001) {
-                hasStuckZeroForBundle = YES;
-                break;
+    NSMutableArray<NSString *> *clearedPlaceholders = [NSMutableArray array];
+    if (!authSheetActive && bundleId.length > 0) {
+        NSDictionary *initialDl = MCPQueryActiveStoreDownloads(bundleId);
+        if ([initialDl[@"active_count"] integerValue] > 0) {
+            NSDictionary *preCancel = MCPCancelStoreDownloadsForApp(bundleId, YES);
+            if ([preCancel[@"cleared_ix_placeholders"] isKindOfClass:[NSArray class]]) {
+                [clearedPlaceholders addObjectsFromArray:preCancel[@"cleared_ix_placeholders"]];
             }
-        }
-        for (NSDictionary *d in initialDlState[@"ss_downloads"]) {
-            NSString *dBid = [d[@"bundle_id"] isKindOfClass:[NSString class]] ? d[@"bundle_id"] : nil;
-            double pct = [d[@"percent_complete"] respondsToSelector:@selector(doubleValue)] ? [d[@"percent_complete"] doubleValue] : 0.0;
-            if ((bundleId.length && [dBid isEqualToString:bundleId]) && pct <= 0.001) {
-                hasStuckZeroForBundle = YES;
-                break;
-            }
-        }
-        if (hasStuckZeroForBundle) {
-            NSDictionary *preCancel = MCPCancelStoreDownloadsForApp(bundleId);
-            [recoveryEvents addObject:@{
-                @"action": @"clear_preexisting_stalled_job",
-                @"detail": preCancel ?: @{}
-            }];
-            [NSThread sleepForTimeInterval:0.6];
+            [recoveryEvents addObject:@{@"action": @"pre_clean_stale_placeholders", @"detail": preCancel}];
+            [NSThread sleepForTimeInterval:0.5];
         }
     }
 
+    // Dispatch Lane 1 purchase transaction (SKUI -> AMS -> ASD)
     NSDictionary *purchaseDispatch = nil;
+    NSTimeInterval perEngineTimeout = MIN(MAX(timeoutSec * 0.25, 10.0), 25.0);
     for (NSString *pricing in pricingOrder) {
-        purchaseDispatch = MCPDispatchPurchaseTransactionEx(adamId, bundleId, targetExtId, pricing, accountDSID, YES);
+        purchaseDispatch = MCPDispatchPurchaseTransactionEx(adamId, bundleId, targetExtId, pricing, accountDSID, perEngineTimeout);
+        if ([purchaseDispatch[@"ix_conflict"] boolValue] && bundleId.length > 0) {
+            NSDictionary *ixFix = MCPCancelStoreDownloadsForApp(bundleId, YES);
+            if ([ixFix[@"cleared_ix_placeholders"] isKindOfClass:[NSArray class]]) {
+                [clearedPlaceholders addObjectsFromArray:ixFix[@"cleared_ix_placeholders"]];
+            }
+            [recoveryEvents addObject:@{@"action": @"ix_code_29_cancel_and_retry", @"detail": ixFix}];
+            purchaseDispatch = MCPDispatchPurchaseTransactionEx(adamId, bundleId, targetExtId, pricing, accountDSID, perEngineTimeout);
+        }
         if ([purchaseDispatch[@"dispatched"] boolValue]) break;
     }
 
     BOOL usedCleanReinstallFallback = NO;
     BOOL sandboxRestored = NO;
-    int stallRecoveryCount = 0;
-    NSDictionary *afterInstallInfo = beforeInstallInfo;
     BOOL completed = NO;
+    BOOL stalledAborted = NO;
+    NSDictionary *afterInstallInfo = beforeInstallInfo;
 
     if (waitForInstall && [purchaseDispatch[@"dispatched"] boolValue]) {
-        NSProcessInfo *clock = NSProcessInfo.processInfo;
+        NSProcessInfo *clock = [NSProcessInfo processInfo];
         NSTimeInterval start = clock.systemUptime;
         NSTimeInterval deadline = start + timeoutSec;
-        NSTimeInterval halfwayCheck = start + MIN(25.0, timeoutSec * 0.45);
-        NSTimeInterval lastProgressChangeTime = start;
+        NSTimeInterval lastProgressAt = start;
+        NSTimeInterval resumeSentAt = 0.0;
         double bestProgress = -1.0;
         double maxObservedProgress = 0.0;
+        BOOL triedResume = NO;
         BOOL sawActiveDownload = NO;
-        BOOL triedResumeInCurrentWindow = NO;
 
         while (clock.systemUptime < deadline) @autoreleasepool {
             NSTimeInterval left = deadline - clock.systemUptime;
-            if (left <= 0) break;
-            [NSThread sleepForTimeInterval:MIN(1.2, left)];
+            if (left <= 0.0) break;
+            [NSThread sleepForTimeInterval:MIN(1.0, left)];
+
             afterInstallInfo = MCPInspectInstalledAppAndMetadata(bundleId, adamId);
             BOOL nowInstalled = [afterInstallInfo[@"installed"] boolValue];
-            uint64_t nowExtId = [afterInstallInfo[@"installed_ext_vrs_id"] respondsToSelector:@selector(unsignedLongLongValue)]
-                ? [afterInstallInfo[@"installed_ext_vrs_id"] unsignedLongLongValue] : 0;
-            NSString *nowVer = [afterInstallInfo[@"installed_version"] isKindOfClass:[NSString class]]
-                ? afterInstallInfo[@"installed_version"] : nil;
+            uint64_t nowExtId = [afterInstallInfo[@"installed_ext_vrs_id"] unsignedLongLongValue];
+            NSString *nowVer = [afterInstallInfo[@"installed_version"] isKindOfClass:[NSString class]] ? afterInstallInfo[@"installed_version"] : nil;
 
             if (targetExtId > 0) {
                 if (nowInstalled && (nowExtId == targetExtId ||
@@ -1523,122 +1868,107 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
                 break;
             }
 
-            // Monitor active download progress and recover from stalled queues
-            NSDictionary *dlState = MCPQueryActiveStoreDownloads();
+            NSDictionary *dlState = MCPQueryActiveStoreDownloads(bundleId);
             double currentMaxPct = -1.0;
             NSInteger activeJobs = 0;
             for (NSDictionary *j in dlState[@"asd_jobs"]) {
-                NSString *jBid = [j[@"bundle_id"] isKindOfClass:[NSString class]] ? j[@"bundle_id"] : nil;
-                if (bundleId.length && [jBid isEqualToString:bundleId]) {
-                    activeJobs++;
-                    double pct = [j[@"percent_complete"] respondsToSelector:@selector(doubleValue)] ? [j[@"percent_complete"] doubleValue] : 0.0;
-                    if (pct > currentMaxPct) currentMaxPct = pct;
-                }
+                activeJobs++;
+                double pct = [j[@"percent_complete"] doubleValue];
+                if (pct > currentMaxPct) currentMaxPct = pct;
             }
             for (NSDictionary *d in dlState[@"ss_downloads"]) {
-                NSString *dBid = [d[@"bundle_id"] isKindOfClass:[NSString class]] ? d[@"bundle_id"] : nil;
-                if (bundleId.length && [dBid isEqualToString:bundleId]) {
-                    activeJobs++;
-                    double pct = [d[@"percent_complete"] respondsToSelector:@selector(doubleValue)] ? [d[@"percent_complete"] doubleValue] : 0.0;
-                    if (pct > currentMaxPct) currentMaxPct = pct;
-                }
+                activeJobs++;
+                double pct = [d[@"percent_complete"] doubleValue];
+                if (pct > currentMaxPct) currentMaxPct = pct;
             }
-
-            if (activeJobs > 0) {
-                sawActiveDownload = YES;
-            }
-            if (currentMaxPct > maxObservedProgress) {
-                maxObservedProgress = currentMaxPct;
-            }
-
+            if (activeJobs > 0 || [dlState[@"ix_placeholders"] count] > 0) sawActiveDownload = YES;
+            if (currentMaxPct > maxObservedProgress) maxObservedProgress = currentMaxPct;
             if (currentMaxPct > bestProgress + 0.0005) {
                 bestProgress = currentMaxPct;
-                lastProgressChangeTime = clock.systemUptime;
-                triedResumeInCurrentWindow = NO;
+                lastProgressAt = clock.systemUptime;
+                triedResume = NO;
+                resumeSentAt = 0.0;
             }
 
-            // While an Apple Account password/confirmation prompt is visible on screen, never cancel or reset the transaction!
-            BOOL authPromptActive = MCPAppStoreIsAuthPromptActiveOnScreen();
-            if (authPromptActive) {
-                lastProgressChangeTime = clock.systemUptime;
+            if (authSheetActive) {
+                lastProgressAt = clock.systemUptime;
                 continue;
             }
 
-            if (clock.systemUptime >= deadline) break;
-            NSTimeInterval stalledSec = clock.systemUptime - lastProgressChangeTime;
-            if (activeJobs > 0 && !triedResumeInCurrentWindow && stalledSec >= 8.0 && stalledSec < 25.0) {
-                triedResumeInCurrentWindow = YES;
+            NSTimeInterval stalledSec = clock.systemUptime - lastProgressAt;
+            double effectiveStallWindow = (bestProgress <= 0.005) ? stallTimeoutSec : MAX(25.0, stallTimeoutSec * 2.0);
+
+            // 12s 0%-stall watchdog: 1 resume attempt -> wait 5s -> clean abort (ASD + SS + IX)
+            if (!triedResume && stalledSec >= effectiveStallWindow) {
+                triedResume = YES;
+                resumeSentAt = clock.systemUptime;
                 NSDictionary *resumed = MCPResumeStoreDownloadsForApp(bundleId);
                 [recoveryEvents addObject:@{
-                    @"action": @"resume_stalled_download",
+                    @"action": @"stall_watchdog_resume",
                     @"stalled_seconds": @(stalledSec),
-                    @"progress": @(bestProgress < 0 ? 0.0 : bestProgress),
-                    @"detail": resumed ?: @{}
+                    @"progress": @(MAX(bestProgress, 0.0)),
+                    @"detail": resumed
                 }];
-            } else if (activeJobs > 0 && stalledSec >= 25.0 && stallRecoveryCount < 2 && (bestProgress < 0.85)) {
-                stallRecoveryCount++;
-                NSDictionary *canceled = MCPCancelStoreDownloadsForApp(bundleId);
-                [NSThread sleepForTimeInterval:1.0];
-                BOOL preferASD = YES;
-                NSArray<NSString *> *retryPricing = (stallRecoveryCount % 2 == 1) ? @[@"STDRDL", @"STDQ"] : pricingOrder;
-                for (NSString *pricing in retryPricing) {
-                    purchaseDispatch = MCPDispatchPurchaseTransactionEx(adamId, bundleId, targetExtId, pricing, accountDSID, preferASD);
-                    if ([purchaseDispatch[@"dispatched"] boolValue]) break;
+            } else if (triedResume && (clock.systemUptime - resumeSentAt) >= MCP_AS_RESUME_WAIT_SEC &&
+                       currentMaxPct <= MAX(bestProgress, 0.0) + 0.005) {
+                NSDictionary *aborted = MCPCancelStoreDownloadsForApp(bundleId, YES);
+                if ([aborted[@"cleared_ix_placeholders"] isKindOfClass:[NSArray class]]) {
+                    [clearedPlaceholders addObjectsFromArray:aborted[@"cleared_ix_placeholders"]];
                 }
-                NSDictionary *resumedAfter = MCPResumeStoreDownloadsForApp(bundleId);
                 [recoveryEvents addObject:@{
-                    @"action": @"cancel_and_retrigger_download",
-                    @"attempt": @(stallRecoveryCount),
+                    @"action": @"stall_watchdog_clean_abort",
                     @"stalled_seconds": @(stalledSec),
-                    @"prefer_asd": @(preferASD),
-                    @"canceled": canceled ?: @{},
-                    @"redispatch": purchaseDispatch ?: @{},
-                    @"resume": resumedAfter ?: @{}
+                    @"detail": aborted
                 }];
-                lastProgressChangeTime = clock.systemUptime;
-                bestProgress = -1.0;
-                triedResumeInCurrentWindow = NO;
+                stalledAborted = YES;
+                break;
             }
 
-            // If downgrading over a newer installed version and installd blocked in-place downgrade (kMIEDowngradeError)
-            // AFTER the download actually progressed >= 80%, unregister the old app bundle while preserving our sandbox snapshot,
-            // then re-dispatch the legacy appExtVrsId install.
+            // Downgrade kMIEDowngradeError recovery: if bundle downloaded >=80% and finished without replacing newer version
             if (isDowngradeOp && wasInstalled && targetExtId > 0 && !usedCleanReinstallFallback &&
-                sawActiveDownload && maxObservedProgress >= 0.80 && clock.systemUptime >= halfwayCheck &&
-                clock.systemUptime < deadline && [dlState[@"active_count"] integerValue] == 0 &&
-                ![dlState[@"query_incomplete"] boolValue]) {
-                if (activeJobs == 0 && nowExtId == beforeExtId) {
-                    usedCleanReinstallFallback = YES;
-                    MCPUninstallAppBundleOnly(bundleId);
+                sawActiveDownload && maxObservedProgress >= 0.80 && activeJobs == 0 &&
+                ![dlState[@"query_incomplete"] boolValue] && nowExtId == beforeExtId) {
+                usedCleanReinstallFallback = YES;
+                NSString *unErr = nil;
+                if (MCPUninstallAppBundleOnly(bundleId, &unErr)) {
                     for (NSString *pricing in @[@"STDRDL", @"STDQ"]) {
-                        purchaseDispatch = MCPDispatchPurchaseTransactionEx(adamId, bundleId, targetExtId, pricing, accountDSID, YES);
+                        purchaseDispatch = MCPDispatchPurchaseTransactionEx(adamId, bundleId, targetExtId, pricing, accountDSID, perEngineTimeout);
                         if ([purchaseDispatch[@"dispatched"] boolValue]) break;
                     }
-                    lastProgressChangeTime = clock.systemUptime;
+                    lastProgressAt = clock.systemUptime;
                     bestProgress = -1.0;
+                    triedResume = NO;
+                    resumeSentAt = 0.0;
                 }
             }
         }
 
-        // Restore sandbox DataContainer if we took a backup and the container path changed or was recreated
+        if (!completed && !stalledAborted && bundleId.length > 0) {
+            NSDictionary *cleanup = MCPCancelStoreDownloadsForApp(bundleId, YES);
+            if ([cleanup[@"cleared_ix_placeholders"] isKindOfClass:[NSArray class]]) {
+                [clearedPlaceholders addObjectsFromArray:cleanup[@"cleared_ix_placeholders"]];
+            }
+            [recoveryEvents addObject:@{@"action": @"deadline_placeholder_cleanup", @"detail": cleanup}];
+        }
+
         afterInstallInfo = MCPInspectInstalledAppAndMetadata(bundleId, adamId);
         NSString *afterDataContainer = [afterInstallInfo[@"data_container_path"] isKindOfClass:[NSString class]]
             ? afterInstallInfo[@"data_container_path"] : nil;
         uint64_t finalExt = [afterInstallInfo[@"installed_ext_vrs_id"] unsignedLongLongValue];
         BOOL targetConfirmed = !targetExtId || finalExt == targetExtId ||
-            (!finalExt && resolvedTargetVersionString.length &&
-             [afterInstallInfo[@"installed_version"] isEqual:resolvedTargetVersionString]);
+            (!finalExt && resolvedTargetVersionString.length && [afterInstallInfo[@"installed_version"] isEqual:resolvedTargetVersionString]);
         if (completed && targetConfirmed && sandboxBackupPath.length && afterDataContainer.length &&
             [afterInstallInfo[@"installed"] boolValue] && MCPRealDirectory(afterDataContainer)) {
             BOOL needsRestore = usedCleanReinstallFallback || ![afterDataContainer isEqualToString:beforeDataContainer];
-            sandboxRestored = needsRestore && MCPRestoreAppDataContainer(sandboxBackupPath, afterDataContainer);
+            NSString *restErr = nil;
+            sandboxRestored = needsRestore && MCPRestoreAppDataContainer(sandboxBackupPath, afterDataContainer, &restErr);
             if (!needsRestore || sandboxRestored) {
                 NSString *finishedBackup = sandboxBackupPath;
-                __block BOOL removed = NO;
-                MCPRunWithEffectiveUID(0, ^{
-                    removed = [NSFileManager.defaultManager removeItemAtPath:finishedBackup error:NULL];
-                });
-                if (removed) sandboxBackupPath = nil;
+                if (MCPRunWithEffectiveUIDEx(0, NULL, ^{
+                    [NSFileManager.defaultManager removeItemAtPath:finishedBackup error:NULL];
+                })) {
+                    sandboxBackupPath = nil;
+                }
             }
         }
     }
@@ -1651,23 +1981,421 @@ static NSDictionary *MCPPerformInstallOrDowngrade(NSDictionary *req, BOOL isDown
         result[@"target_app_ext_vrs_id"] = [NSString stringWithFormat:@"%llu", targetExtId];
         result[@"target_external_version_id"] = @(targetExtId);
     }
-    if (resolvedTargetVersionString.length) {
-        result[@"target_version"] = resolvedTargetVersionString;
-    }
+    if (resolvedTargetVersionString.length) result[@"target_version"] = resolvedTargetVersionString;
     result[@"purchase_dispatch"] = purchaseDispatch ?: @{};
     result[@"before_install"] = beforeInstallInfo ?: @{};
     result[@"after_install"] = afterInstallInfo ?: @{};
     result[@"completed"] = @(completed);
+    result[@"stalled_aborted"] = @(stalledAborted);
+    result[@"cleared_ix_placeholders"] = clearedPlaceholders;
     result[@"clean_reinstall_fallback_used"] = @(usedCleanReinstallFallback);
-    result[@"sandbox_data_preserved"] = @(preserveData && (sandboxRestored ||
-        (!usedCleanReinstallFallback && !sandboxBackupPath.length)));
+    result[@"sandbox_data_preserved"] = @(preserveData && (sandboxRestored || (!usedCleanReinstallFallback && !sandboxBackupPath.length)));
     if (sandboxBackupPath.length) result[@"sandbox_backup_path"] = sandboxBackupPath;
-    result[@"stall_recovery_attempts"] = @(stallRecoveryCount);
-    if (recoveryEvents.count > 0) {
-        result[@"queue_recovery_events"] = recoveryEvents;
+    if (recoveryEvents.count > 0) result[@"queue_recovery_events"] = recoveryEvents;
+    if (![purchaseDispatch[@"dispatched"] boolValue] && [purchaseDispatch[@"error"] length]) {
+        result[@"error"] = purchaseDispatch[@"error"];
+    } else if (stalledAborted) {
+        result[@"error"] = [NSString stringWithFormat:@"Stalled at 0%% for %.0fs; resumed once and cleanly aborted with IX placeholder cleanup", stallTimeoutSec];
     }
-    result[@"downloads"] = MCPQueryActiveStoreDownloads();
+    result[@"downloads"] = MCPQueryActiveStoreDownloads(bundleId);
     return result;
+}
+
+#pragma mark - Standalone CLI MZ Auth & Direct IPA Fetch (Keychain + AES-256 Encrypted Fallback)
+
+typedef CCCryptorStatus (*MCPCLIGCMOneshotEnc)(CCAlgorithm, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t, void *, void *, size_t *);
+typedef CCCryptorStatus (*MCPCLIGCMOneshotDec)(CCAlgorithm, const void *, size_t, const void *, size_t, const void *, size_t, const void *, size_t, void *, const void *, size_t);
+
+static NSString *MCPCLIMaskAcct(NSString *appleId) {
+    if (!appleId.length) return @"";
+    NSRange at = [appleId rangeOfString:@"@"];
+    if (at.location != NSNotFound && at.location > 1) {
+        return [NSString stringWithFormat:@"%@***%@", [appleId substringToIndex:1], [appleId substringFromIndex:at.location]];
+    }
+    return @"***";
+}
+
+static NSString *MCPCLIGenerateGUID(void) {
+    uint8_t b[6] = {0};
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(b), b) != errSecSuccess) {
+        for (int i = 0; i < 6; i++) b[i] = (uint8_t)arc4random_uniform(256);
+    }
+    return [MCPHexStringLocal(b, sizeof(b)) uppercaseString];
+}
+
+static NSData *MCPCLILoadKeychain(NSString *acct) {
+    NSDictionary *q = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: MCP_AS_KEYCHAIN_SERVICE,
+        (__bridge id)kSecAttrAccount: acct,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+    };
+    CFTypeRef item = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &item) != errSecSuccess || !item) return nil;
+    return CFBridgingRelease(item);
+}
+
+static OSStatus MCPCLISaveKeychain(NSString *acct, NSData *data) {
+    NSDictionary *m = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: MCP_AS_KEYCHAIN_SERVICE,
+        (__bridge id)kSecAttrAccount: acct
+    };
+    NSDictionary *a = @{
+        (__bridge id)kSecValueData: data,
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    };
+    OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)m, (__bridge CFDictionaryRef)a);
+    if (st == errSecItemNotFound) {
+        NSMutableDictionary *add = [m mutableCopy];
+        [add addEntriesFromDictionary:a];
+        st = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    }
+    return st;
+}
+
+static NSData *MCPCLIDeriveWrapKey(const uint8_t salt[16]) {
+    NSData *seed = MCPCLILoadKeychain(MCP_AS_KEYCHAIN_ACCT_WRAPKEY);
+    if (seed.length < 32) {
+        NSMutableData *mat = [NSMutableData data];
+        char buf[128] = {0};
+        size_t blen = sizeof(buf);
+        if (sysctlbyname("kern.hostname", buf, &blen, NULL, 0) == 0) [mat appendBytes:buf length:strnlen(buf, sizeof(buf))];
+        memset(buf, 0, sizeof(buf)); blen = sizeof(buf);
+        if (sysctlbyname("hw.machine", buf, &blen, NULL, 0) == 0) [mat appendBytes:buf length:strnlen(buf, sizeof(buf))];
+        const char *tag = "com.witchan.ios-mcp.mz.session.v3";
+        [mat appendBytes:tag length:strlen(tag)];
+        seed = mat;
+    }
+    NSMutableData *key = [NSMutableData dataWithLength:32];
+    if (CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)seed.bytes, seed.length, salt, 16, kCCPRFHmacAlgSHA256, 100000, key.mutableBytes, 32) != kCCSuccess) {
+        return nil;
+    }
+    return key;
+}
+
+static NSData *MCPCLIEncryptSession(NSData *plain) {
+    uint8_t salt[16] = {0};
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, salt) != errSecSuccess) return nil;
+    NSData *key = MCPCLIDeriveWrapKey(salt);
+    if (key.length != 32) return nil;
+    MCPCLIGCMOneshotEnc gcmEnc = (MCPCLIGCMOneshotEnc)dlsym(RTLD_DEFAULT, "CCCryptorGCMOneshotEncrypt");
+    if (gcmEnc) {
+        uint8_t iv[12] = {0}, tag[16] = {0};
+        size_t tagLen = 16;
+        if (SecRandomCopyBytes(kSecRandomDefault, 12, iv) != errSecSuccess) return nil;
+        NSMutableData *ct = [NSMutableData dataWithLength:plain.length];
+        if (gcmEnc(kCCAlgorithmAES, key.bytes, 32, iv, 12, "MZCG", 4, plain.bytes, plain.length, ct.mutableBytes, tag, &tagLen) == kCCSuccess && tagLen == 16) {
+            NSMutableData *out = [NSMutableData data];
+            [out appendBytes:"MZCG" length:4]; [out appendBytes:salt length:16];
+            [out appendBytes:iv length:12]; [out appendBytes:tag length:16]; [out appendData:ct];
+            return out;
+        }
+    }
+    uint8_t iv[16] = {0};
+    if (SecRandomCopyBytes(kSecRandomDefault, 16, iv) != errSecSuccess) return nil;
+    NSMutableData *ct = [NSMutableData dataWithLength:plain.length + kCCBlockSizeAES128];
+    size_t outLen = 0;
+    if (CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key.bytes, 32, iv, plain.bytes, plain.length, ct.mutableBytes, ct.length, &outLen) != kCCSuccess) return nil;
+    ct.length = outLen;
+    uint8_t mac[CC_SHA256_DIGEST_LENGTH];
+    CCHmacContext ctx;
+    CCHmacInit(&ctx, kCCHmacAlgSHA256, key.bytes, 32);
+    CCHmacUpdate(&ctx, "MZCH", 4); CCHmacUpdate(&ctx, salt, 16);
+    CCHmacUpdate(&ctx, iv, 16); CCHmacUpdate(&ctx, ct.bytes, ct.length);
+    CCHmacFinal(&ctx, mac);
+    NSMutableData *out = [NSMutableData data];
+    [out appendBytes:"MZCH" length:4]; [out appendBytes:salt length:16];
+    [out appendBytes:iv length:16]; [out appendBytes:mac length:CC_SHA256_DIGEST_LENGTH]; [out appendData:ct];
+    return out;
+}
+
+static NSData *MCPCLIDecryptSession(NSData *blob) {
+    if (blob.length < 48) return nil;
+    const uint8_t *p = (const uint8_t *)blob.bytes;
+    if (memcmp(p, "MZCG", 4) == 0) {
+        NSData *key = MCPCLIDeriveWrapKey(p + 4);
+        MCPCLIGCMOneshotDec gcmDec = (MCPCLIGCMOneshotDec)dlsym(RTLD_DEFAULT, "CCCryptorGCMOneshotDecrypt");
+        if (!gcmDec || key.length != 32) return nil;
+        size_t ctLen = blob.length - 48;
+        NSMutableData *pt = [NSMutableData dataWithLength:ctLen];
+        return (gcmDec(kCCAlgorithmAES, key.bytes, 32, p + 20, 12, "MZCG", 4, p + 48, ctLen, pt.mutableBytes, p + 32, 16) == kCCSuccess) ? pt : nil;
+    }
+    if (memcmp(p, "MZCH", 4) == 0 && blob.length >= 68) {
+        NSData *key = MCPCLIDeriveWrapKey(p + 4);
+        if (key.length != 32) return nil;
+        size_t ctLen = blob.length - 68;
+        uint8_t mac[CC_SHA256_DIGEST_LENGTH];
+        CCHmacContext ctx;
+        CCHmacInit(&ctx, kCCHmacAlgSHA256, key.bytes, 32);
+        CCHmacUpdate(&ctx, "MZCH", 4); CCHmacUpdate(&ctx, p + 4, 16);
+        CCHmacUpdate(&ctx, p + 20, 16); CCHmacUpdate(&ctx, p + 68, ctLen);
+        CCHmacFinal(&ctx, mac);
+        uint8_t diff = 0;
+        for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) diff |= (uint8_t)(mac[i] ^ p[36 + i]);
+        if (diff != 0) return nil;
+        NSMutableData *pt = [NSMutableData dataWithLength:ctLen + kCCBlockSizeAES128];
+        size_t outLen = 0;
+        if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key.bytes, 32, p + 20, p + 68, ctLen, pt.mutableBytes, pt.length, &outLen) != kCCSuccess) return nil;
+        pt.length = outLen;
+        return pt;
+    }
+    return nil;
+}
+
+static NSDictionary *MCPCLILoadMZSession(NSString **outBackend) {
+    if (outBackend) *outBackend = @"none";
+    NSData *kc = MCPCLILoadKeychain(MCP_AS_KEYCHAIN_ACCT_SESSION);
+    if (kc.length > 0) {
+        NSDictionary *d = [NSJSONSerialization JSONObjectWithData:kc options:0 error:nil];
+        if ([d isKindOfClass:[NSDictionary class]] && [d[@"password_token"] length] > 0) {
+            if (outBackend) *outBackend = @"keychain_mz";
+            return d;
+        }
+    }
+    NSData *enc = [NSData dataWithContentsOfFile:MCPResolveJBPathLocal(MCP_AS_SESSION_FILE_REL)];
+    NSData *plain = enc.length ? MCPCLIDecryptSession(enc) : nil;
+    if (plain.length > 0) {
+        NSDictionary *d = [NSJSONSerialization JSONObjectWithData:plain options:0 error:nil];
+        if ([d isKindOfClass:[NSDictionary class]] && [d[@"password_token"] length] > 0) {
+            if (outBackend) *outBackend = @"encrypted_file_mz";
+            return d;
+        }
+    }
+    return nil;
+}
+
+static BOOL MCPCLISaveMZSession(NSDictionary *sess, NSString **outBackend, NSString **outErr) {
+    NSData *plain = [NSJSONSerialization dataWithJSONObject:sess options:0 error:nil];
+    if (!plain) return NO;
+    if (MCPCLISaveKeychain(MCP_AS_KEYCHAIN_ACCT_SESSION, plain) == errSecSuccess) {
+        unlink(MCPResolveJBPathLocal(MCP_AS_SESSION_FILE_REL).fileSystemRepresentation);
+        if (outBackend) *outBackend = @"keychain_mz";
+        return YES;
+    }
+    NSData *enc = MCPCLIEncryptSession(plain);
+    if (!enc) {
+        if (outErr) *outErr = @"Failed to encrypt session";
+        return NO;
+    }
+    NSString *path = MCPResolveJBPathLocal(MCP_AS_SESSION_FILE_REL);
+    [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+    if (![enc writeToFile:path options:NSDataWritingAtomic error:nil]) {
+        if (outErr) *outErr = @"Failed to write encrypted session file";
+        return NO;
+    }
+    chmod(path.fileSystemRepresentation, 0600);
+    if (outBackend) *outBackend = @"encrypted_file_mz";
+    return YES;
+}
+
+static NSDictionary *MCPCLIPostPlist(NSDictionary *body, NSString *urlStr, NSDictionary *headers, NSHTTPURLResponse **outResp, NSString **outErr) {
+    NSData *reqData = [NSPropertyListSerialization dataWithPropertyList:body format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+    if (!reqData) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    req.HTTPMethod = @"POST";
+    req.HTTPBody = reqData;
+    [req setValue:@"application/x-apple-plist" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:MCP_AS_DEFAULT_UA forHTTPHeaderField:@"User-Agent"];
+    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+        if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) [req setValue:v forHTTPHeaderField:k];
+    }];
+    id parsed = MCPFetchJSONSynchronously(req, outResp, 20.0, outErr);
+    return [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
+}
+
+static NSDictionary *MCPHandleCLIAuthOp(NSDictionary *req, NSString **outError) {
+    NSString *sub = [req[@"auth_action"] isKindOfClass:[NSString class]] ? [req[@"auth_action"] lowercaseString] :
+                    ([req[@"action"] isKindOfClass:[NSString class]] ? [req[@"action"] lowercaseString] : @"status");
+    if ([sub isEqualToString:@"status"]) {
+        NSString *backend = @"none";
+        NSDictionary *sess = MCPCLILoadMZSession(&backend);
+        if (!sess) return @{@"authenticated": @NO, @"backend": @"none"};
+        return @{
+            @"authenticated": @YES,
+            @"dsid": sess[@"dsid"] ?: @"",
+            @"storefront": sess[@"storefront"] ?: @"143441-1,29",
+            @"account_masked": MCPCLIMaskAcct(sess[@"apple_id"] ?: @""),
+            @"backend": backend,
+            @"has_kbsync": @([sess[@"kbsync_b64"] isKindOfClass:[NSString class]] && [sess[@"kbsync_b64"] length] > 0)
+        };
+    }
+    if ([sub isEqualToString:@"logout"]) {
+        NSDictionary *m = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: MCP_AS_KEYCHAIN_SERVICE,
+            (__bridge id)kSecAttrAccount: MCP_AS_KEYCHAIN_ACCT_SESSION
+        };
+        SecItemDelete((__bridge CFDictionaryRef)m);
+        unlink(MCPResolveJBPathLocal(MCP_AS_SESSION_FILE_REL).fileSystemRepresentation);
+        return @{@"authenticated": @NO, @"logged_out": @YES};
+    }
+    if ([sub isEqualToString:@"login"] || [sub isEqualToString:@"verify_2fa"]) {
+        NSString *appleId = [req[@"apple_id"] isKindOfClass:[NSString class]] ? req[@"apple_id"] : nil;
+        NSString *password = [req[@"password"] isKindOfClass:[NSString class]] ? req[@"password"] : nil;
+        NSString *code = [req[@"code"] isKindOfClass:[NSString class]] ? req[@"code"] : nil;
+        if (!appleId.length || !password.length) {
+            if (outError) *outError = @"auth login/verify_2fa requires apple_id and password";
+            return nil;
+        }
+        BOOL is2FA = [sub isEqualToString:@"verify_2fa"] && code.length > 0;
+        NSString *guid = [req[@"guid"] isKindOfClass:[NSString class]] ? req[@"guid"] : MCPCLIGenerateGUID();
+        NSDictionary *body = @{
+            @"appleId": appleId,
+            @"password": is2FA ? [password stringByAppendingString:code] : password,
+            @"attempt": is2FA ? @"2" : @"1",
+            @"createSession": @YES,
+            @"guid": guid,
+            @"rmp": @0,
+            @"why": @"signIn"
+        };
+        NSHTTPURLResponse *httpResp = nil;
+        NSDictionary *plist = MCPCLIPostPlist(body, [NSString stringWithFormat:@"%@?guid=%@", MCP_AS_AUTH_URL_FAST, guid], @{}, &httpResp, outError);
+        if (!plist) {
+            plist = MCPCLIPostPlist(body, [NSString stringWithFormat:@"%@?guid=%@", MCP_AS_AUTH_URL_LEGACY, guid], @{}, &httpResp, outError);
+        }
+        if (!plist) return nil;
+        NSString *msg = [plist[@"customerMessage"] isKindOfClass:[NSString class]] ? plist[@"customerMessage"] : @"";
+        if ([msg containsString:@"Configurator_message"] || [msg.lowercaseString containsString:@"verification code"]) {
+            return @{@"authenticated": @NO, @"needs_2fa": @YES, @"guid": guid, @"message": msg};
+        }
+        NSString *dsid = plist[@"dsPersonId"] ? [plist[@"dsPersonId"] description] : @"";
+        NSString *tok = [plist[@"passwordToken"] isKindOfClass:[NSString class]] ? plist[@"passwordToken"] : @"";
+        if (!dsid.length || !tok.length) {
+            if (outError) *outError = msg.length ? msg : @"Authentication rejected";
+            return nil;
+        }
+        NSMutableDictionary *cookies = [NSMutableDictionary dictionary];
+        if (httpResp && httpResp.URL) {
+            for (NSHTTPCookie *c in [NSHTTPCookie cookiesWithResponseHeaderFields:httpResp.allHeaderFields forURL:httpResp.URL]) {
+                if (c.name.length && c.value.length) cookies[c.name] = c.value;
+            }
+        }
+        NSString *sf = [httpResp valueForHTTPHeaderField:@"X-Set-Apple-Store-Front"] ?: plist[@"storeFront"] ?: @"143441-1,29";
+        NSMutableDictionary *sess = [@{
+            @"apple_id": appleId, @"dsid": dsid, @"password_token": tok,
+            @"storefront": sf, @"cookies": cookies, @"guid": guid,
+            @"expires_at": @([[NSDate date] timeIntervalSince1970] + 86400.0 * 7.0)
+        } mutableCopy];
+        if ([req[@"kbsync_b64"] isKindOfClass:[NSString class]]) sess[@"kbsync_b64"] = req[@"kbsync_b64"];
+        NSString *backend = @"none";
+        if (!MCPCLISaveMZSession(sess, &backend, outError)) return nil;
+        return @{@"authenticated": @YES, @"dsid": dsid, @"storefront": sf, @"account_masked": MCPCLIMaskAcct(appleId), @"backend": backend};
+    }
+    if (outError) *outError = [NSString stringWithFormat:@"Unsupported auth action '%@'", sub];
+    return nil;
+}
+
+static NSDictionary *MCPHandleCLIIPAFetchOp(NSDictionary *req, NSString **outError) {
+    uint64_t adamId = [req[@"adam_id"] unsignedLongLongValue];
+    uint64_t extVrsId = [req[@"app_ext_vrs_id"] ?: req[@"external_version_id"] unsignedLongLongValue];
+    if (adamId == 0) {
+        if (outError) *outError = @"ipa_fetch requires adam_id";
+        return nil;
+    }
+    NSDictionary *sess = MCPCLILoadMZSession(NULL);
+    if (!sess) {
+        if (outError) *outError = @"No MZ session; run auth login first";
+        return nil;
+    }
+    NSString *guid = sess[@"guid"] ?: MCPCLIGenerateGUID();
+    NSMutableDictionary *hdrs = [NSMutableDictionary dictionary];
+    hdrs[@"X-Dsid"] = [sess[@"dsid"] description];
+    hdrs[@"iCloud-DSID"] = [sess[@"dsid"] description];
+    hdrs[@"X-Token"] = sess[@"password_token"];
+    hdrs[@"X-Apple-Store-Front"] = sess[@"storefront"] ?: @"143441-1,29";
+    NSDictionary *cookies = [sess[@"cookies"] isKindOfClass:[NSDictionary class]] ? sess[@"cookies"] : nil;
+    if (cookies.count > 0) {
+        NSMutableArray *pairs = [NSMutableArray array];
+        [cookies enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *s) { [pairs addObject:[NSString stringWithFormat:@"%@=%@", k, v]]; }];
+        hdrs[@"Cookie"] = [pairs componentsJoinedByString:@"; "];
+    }
+
+    NSMutableDictionary *body = [@{@"creditDisplay": @"", @"guid": guid, @"salableAdamId": [NSString stringWithFormat:@"%llu", adamId]} mutableCopy];
+    if (extVrsId > 0) body[@"externalVersionId"] = [NSString stringWithFormat:@"%llu", extVrsId];
+    NSString *dlURL = [NSString stringWithFormat:@"%@?guid=%@", MCP_AS_DOWNLOAD_URL, guid];
+    NSDictionary *resp = MCPCLIPostPlist(body, dlURL, hdrs, NULL, outError);
+    if (!resp) return nil;
+
+    NSString *failType = [resp[@"failureType"] description] ?: @"";
+    if ([failType isEqualToString:@"5002"] || [failType isEqualToString:@"9610"]) {
+        NSMutableDictionary *buyBody = [@{
+            @"appExtVrsId": extVrsId > 0 ? [NSString stringWithFormat:@"%llu", extVrsId] : @"0",
+            @"buyAndCancel": @"false", @"guid": guid, @"hasAskedToFulfillPreorder": @"true",
+            @"price": @"0", @"pricingParameters": @"STDQ", @"productType": @"C",
+            @"salableAdamId": [NSString stringWithFormat:@"%llu", adamId]
+        } mutableCopy];
+        if ([sess[@"kbsync_b64"] isKindOfClass:[NSString class]]) {
+            NSData *kb = [[NSData alloc] initWithBase64EncodedString:sess[@"kbsync_b64"] options:0];
+            if (kb.length) buyBody[@"kbsync"] = kb;
+        }
+        NSDictionary *buyResp = MCPCLIPostPlist(buyBody, MCP_AS_BUY_URL, hdrs, NULL, outError);
+        if (!buyResp || [([buyResp[@"failureType"] description] ?: @"") length] > 0) {
+            if (outError && !*outError) *outError = buyResp[@"customerMessage"] ?: @"buyProduct failed (kbsync may be required)";
+            return nil;
+        }
+        resp = MCPCLIPostPlist(body, dlURL, hdrs, NULL, outError);
+        if (!resp) return nil;
+    }
+
+    NSArray *songList = [resp[@"songList"] isKindOfClass:[NSArray class]] ? resp[@"songList"] : nil;
+    NSDictionary *item = [songList.firstObject isKindOfClass:[NSDictionary class]] ? songList.firstObject : nil;
+    NSString *cdnURLStr = [item[@"URL"] isKindOfClass:[NSString class]] ? item[@"URL"] : nil;
+    if (!cdnURLStr.length) {
+        if (outError) *outError = resp[@"customerMessage"] ?: @"volumeStoreDownloadProduct missing songList[0].URL";
+        return nil;
+    }
+
+    NSString *cacheDir = MCPResolveJBPathLocal(MCP_AS_IPA_CACHE_REL);
+    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *ipaPath = [cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%llu-%llu.ipa", adamId, extVrsId]];
+    NSString *metaOutPath = [ipaPath stringByAppendingString:@".mz.plist"];
+
+    // Download IPA via NSURLSession with CFRunLoop pump
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 30.0;
+    cfg.timeoutIntervalForResource = 600.0;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSError *dlErr = nil;
+    __block BOOL moved = NO;
+    NSMutableURLRequest *dlReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:cdnURLStr]];
+    [dlReq setValue:MCP_AS_DEFAULT_UA forHTTPHeaderField:@"User-Agent"];
+    [[session downloadTaskWithRequest:dlReq completionHandler:^(NSURL *loc, __unused NSURLResponse *r, NSError *e) {
+        dlErr = e;
+        if (!e && loc) {
+            [[NSFileManager defaultManager] removeItemAtPath:ipaPath error:nil];
+            moved = [[NSFileManager defaultManager] moveItemAtURL:loc toURL:[NSURL fileURLWithPath:ipaPath] error:&dlErr];
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    BOOL finished = MCPWaitForSemaphoreWithRunLoop(sem, 605.0);
+    [session finishTasksAndInvalidate];
+    if (!finished || !moved || dlErr) {
+        if (outError) *outError = dlErr.localizedDescription ?: @"IPA download failed or timed out";
+        return nil;
+    }
+
+    // Persist sidecar metadata+sinfs plist for SpringBoard MCPMZClient injector (zero libz link requirement in CLI)
+    NSDictionary *sidecar = @{
+        @"apple_id": sess[@"apple_id"] ?: @"",
+        @"sinfs": [item[@"sinfs"] isKindOfClass:[NSArray class]] ? item[@"sinfs"] : @[],
+        @"metadata": [item[@"metadata"] isKindOfClass:[NSDictionary class]] ? item[@"metadata"] : @{}
+    };
+    NSData *scData = [NSPropertyListSerialization dataWithPropertyList:sidecar format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (scData) [scData writeToFile:metaOutPath atomically:YES];
+
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:ipaPath error:nil];
+    return @{
+        @"ipa_path": ipaPath,
+        @"sidecar_plist": scData ? metaOutPath : @"",
+        @"size": attrs[NSFileSize] ?: @0,
+        @"ext_vrs_id": @(extVrsId),
+        @"sinf_count": @([sidecar[@"sinfs"] count]),
+        @"has_metadata": @([sidecar[@"metadata"] count] > 0)
+    };
 }
 
 #pragma mark - CLI Entry Point
@@ -1693,8 +2421,10 @@ static int MCPAppStoreMain(int argc, const char *argv[]) {
                 NSString *arg2 = [NSString stringWithUTF8String:argv[2]];
                 if ([subcmd isEqualToString:@"search"]) {
                     cliReq[@"query"] = arg2;
+                } else if ([subcmd isEqualToString:@"auth"]) {
+                    cliReq[@"auth_action"] = arg2;
                 } else {
-                    uint64_t maybeAdam = strtoull(arg2.UTF8String, NULL, 10);
+                    uint64_t maybeAdam = strtoull(arg2.UTF8String ?: "", NULL, 10);
                     if (maybeAdam > 100000 && [arg2 rangeOfString:@"."].location == NSNotFound) {
                         cliReq[@"adam_id"] = @(maybeAdam);
                     } else {
@@ -1709,8 +2439,7 @@ static int MCPAppStoreMain(int argc, const char *argv[]) {
         }
 
         if (![req isKindOfClass:[NSDictionary class]]) {
-            const char *err = "{\"ok\":false,\"error\":\"invalid mcp-appstore request\"}\n";
-            fputs(err, stdout);
+            fputs("{\"ok\":false,\"error\":\"invalid mcp-appstore request\"}\n", stdout);
             return 1;
         }
 
@@ -1741,28 +2470,22 @@ static int MCPAppStoreMain(int argc, const char *argv[]) {
                 [httpReq setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)" forHTTPHeaderField:@"User-Agent"];
                 id json = MCPFetchJSONSynchronously(httpReq, NULL, 8.0, &errMsg);
                 if ([json isKindOfClass:NSDictionary.class] && [json[@"results"] isKindOfClass:NSArray.class]) {
-                    NSArray *rawResults = json[@"results"];
-                    NSMutableArray *items = [NSMutableArray arrayWithCapacity:rawResults.count];
-                    for (id r in rawResults) {
-                        if ([r isKindOfClass:[NSDictionary class]]) {
-                            [items addObject:MCPFormatITunesTrackItem(r)];
-                        }
+                    NSMutableArray *items = [NSMutableArray array];
+                    for (id r in json[@"results"]) {
+                        if ([r isKindOfClass:[NSDictionary class]]) [items addObject:MCPFormatITunesTrackItem(r)];
                     }
-                    NSMutableDictionary *searchRes = [NSMutableDictionary dictionary];
-                    searchRes[@"query"] = query;
-                    searchRes[@"country"] = country.uppercaseString;
-                    searchRes[@"count"] = @(items.count);
-                    searchRes[@"results"] = items;
-
+                    NSMutableDictionary *searchRes = [@{
+                        @"query": query,
+                        @"country": country.uppercaseString,
+                        @"count": @(items.count),
+                        @"results": items
+                    } mutableCopy];
                     if (includeVersions && items.count > 0) {
                         NSDictionary *top = items.firstObject;
-                        uint64_t topAdam = [top[@"adam_id"] respondsToSelector:@selector(unsignedLongLongValue)] ? [top[@"adam_id"] unsignedLongLongValue] : 0;
-                        NSString *topBid = [top[@"bundle_id"] isKindOfClass:[NSString class]] ? top[@"bundle_id"] : nil;
+                        uint64_t topAdam = [top[@"adam_id"] unsignedLongLongValue];
                         if (topAdam > 0) {
-                            NSDictionary *topHist = MCPFetchVersionHistoryForApp(topBid, topAdam, country, NULL);
-                            if (topHist) {
-                                searchRes[@"top_match_version_history"] = topHist;
-                            }
+                            NSDictionary *topHist = MCPFetchVersionHistoryForApp(top[@"bundle_id"], topAdam, country, NULL);
+                            if (topHist) searchRes[@"top_match_version_history"] = topHist;
                         }
                     }
                     result = searchRes;
@@ -1777,16 +2500,31 @@ static int MCPAppStoreMain(int argc, const char *argv[]) {
         } else if ([op isEqualToString:@"downgrade"]) {
             result = MCPPerformInstallOrDowngrade(req, YES, &errMsg);
         } else if ([op isEqualToString:@"status"]) {
-            result = @{
-                @"store_account": MCPResolveActiveStoreAccount(NULL),
-                @"downloads": MCPQueryActiveStoreDownloads()
-            };
-        } else if ([op isEqualToString:@"cancel_downloads"]) {
             NSString *bundleId = [req[@"bundle_id"] isKindOfClass:[NSString class]] ? req[@"bundle_id"] : nil;
-            result = MCPCancelStoreDownloadsForApp(bundleId);
+            NSString *mzBackend = @"none";
+            NSDictionary *mzSess = MCPCLILoadMZSession(&mzBackend);
+            result = @{
+                @"uid": @(getuid()),
+                @"euid": @(geteuid()),
+                @"store_account": MCPResolveActiveStoreAccount(NULL),
+                @"downloads": MCPQueryActiveStoreDownloads(bundleId),
+                @"mz_auth": @{
+                    @"authenticated": @(mzSess != nil),
+                    @"backend": mzBackend,
+                    @"account_masked": mzSess ? MCPCLIMaskAcct(mzSess[@"apple_id"] ?: @"") : @""
+                }
+            };
+        } else if ([op isEqualToString:@"cancel"] || [op isEqualToString:@"cancel_downloads"]) {
+            NSString *bundleId = [req[@"bundle_id"] isKindOfClass:[NSString class]] ? req[@"bundle_id"] : nil;
+            BOOL clearPlaceholders = (req[@"clear_placeholders"] == nil) ? YES : [req[@"clear_placeholders"] boolValue];
+            result = MCPCancelStoreDownloadsForApp(bundleId, clearPlaceholders);
         } else if ([op isEqualToString:@"resume_downloads"]) {
             NSString *bundleId = [req[@"bundle_id"] isKindOfClass:[NSString class]] ? req[@"bundle_id"] : nil;
             result = MCPResumeStoreDownloadsForApp(bundleId);
+        } else if ([op isEqualToString:@"auth"]) {
+            result = MCPHandleCLIAuthOp(req, &errMsg);
+        } else if ([op isEqualToString:@"ipa_fetch"]) {
+            result = MCPHandleCLIIPAFetchOp(req, &errMsg);
         } else {
             errMsg = [NSString stringWithFormat:@"Unsupported mcp-appstore op: %@", op];
         }
@@ -1808,8 +2546,15 @@ int main(int argc, const char *argv[]) {
         @try {
             return MCPAppStoreMain(argc, argv);
         } @catch (NSException *exception) {
-            if (![exception.name isEqualToString:@"MCPIdentity"]) @throw;
-            fputs("{\"ok\":false,\"error\":\"Helper identity check failed\"}\n", stdout);
+            NSString *msg = exception.reason ?: exception.name ?: @"Unexpected mcp-appstore exception";
+            NSDictionary *errObj = @{@"ok": @NO, @"error": msg, @"exception": exception.name ?: @"NSException"};
+            NSData *data = [NSJSONSerialization dataWithJSONObject:errObj options:0 error:NULL];
+            if (data) {
+                fwrite(data.bytes, 1, data.length, stdout);
+                fputc('\n', stdout);
+            } else {
+                fputs("{\"ok\":false,\"error\":\"Unhandled mcp-appstore exception\"}\n", stdout);
+            }
             return 1;
         }
     }

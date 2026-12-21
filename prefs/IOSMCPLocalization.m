@@ -7,8 +7,12 @@
 
 NSString *IOSMCPLocalizedString(NSString *key) {
     if (!key.length) return @"";
-    NSBundle *bundle = [NSBundle bundleForClass:IOSMCPLocalizationAnchor.class];
-    NSString *englishPath = [bundle pathForResource:@"en" ofType:@"lproj"];
-    NSBundle *english = englishPath ? [NSBundle bundleWithPath:englishPath] : bundle;
+    static NSBundle *english;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBundle *bundle = [NSBundle bundleForClass:IOSMCPLocalizationAnchor.class];
+        NSString *path = [bundle pathForResource:@"en" ofType:@"lproj"];
+        english = (path ? [NSBundle bundleWithPath:path] : nil) ?: bundle;
+    });
     return [english localizedStringForKey:key value:key table:nil] ?: key;
 }

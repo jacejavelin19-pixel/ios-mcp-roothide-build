@@ -4,7 +4,12 @@
 #include <roothide.h>
 #endif
 #import <arpa/inet.h>
+#import <ctype.h>
 #import <dlfcn.h>
+#import <libkern/OSByteOrder.h>
+#import <mach-o/fat.h>
+#import <mach-o/loader.h>
+#import <limits.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <netinet/in.h>
@@ -93,21 +98,290 @@ static NSString *MCPAMResolveOutputPath(NSString *path) {
     return path;
 }
 
+static BOOL gMCPAMAllowAppleSystemTarget = NO;
+
+#ifndef CS_PLATFORM_BINARY
+#define CS_PLATFORM_BINARY 0x04000000u
+#endif
+#ifndef CSMAGIC_EMBEDDED_SIGNATURE
+#define CSMAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
+#endif
+#ifndef CSMAGIC_CODEDIRECTORY
+#define CSMAGIC_CODEDIRECTORY 0xfade0c02u
+#endif
+#ifndef CSSLOT_CODEDIRECTORY
+#define CSSLOT_CODEDIRECTORY 0x0u
+#endif
+#ifndef CSSLOT_ALTERNATE_CODEDIRECTORIES
+#define CSSLOT_ALTERNATE_CODEDIRECTORIES 0x1000u
+#endif
+#ifndef CSSLOT_ALTERNATE_CODEDIRECTORIES_LIMIT
+#define CSSLOT_ALTERNATE_CODEDIRECTORIES_LIMIT 0x1005u
+#endif
+#ifndef CSSLOT_SIGNATURESLOT
+#define CSSLOT_SIGNATURESLOT 0x10000u
+#endif
+
+static uint32_t MCPAMReadBE32(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return OSSwapBigToHostInt32(v);
+}
+
+static uint64_t MCPAMReadBE64(const uint8_t *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return OSSwapBigToHostInt64(v);
+}
+
+static uint32_t MCPAMReadHost32(const uint8_t *p, BOOL swap) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return swap ? OSSwapInt32(v) : v;
+}
+
+static BOOL MCPAMIsAppleSystemPrefixPath(NSString *normPath) {
+    if (!normPath.length) return NO;
+    NSArray<NSString *> *prefixes = @[
+        @"/Applications/",
+        @"/System/",
+        @"/usr/",
+        @"/sbin/",
+        @"/bin/",
+        @"/private/var/staged_system_apps/",
+        @"/var/staged_system_apps/"
+    ];
+    for (NSString *prefix in prefixes) {
+        if ([normPath hasPrefix:prefix]) return YES;
+    }
+    return [normPath isEqualToString:@"/Applications"] ||
+           [normPath isEqualToString:@"/System"] ||
+           [normPath isEqualToString:@"/usr"] ||
+           [normPath isEqualToString:@"/sbin"] ||
+           [normPath isEqualToString:@"/bin"];
+}
+
+static BOOL MCPAMBundleIdIsApple(NSString *bundleId) {
+    if (![bundleId isKindOfClass:[NSString class]] || bundleId.length < 10) return NO;
+    return [[bundleId lowercaseString] hasPrefix:@"com.apple."];
+}
+
+static NSString *MCPAMFindAppleBundleIdInAncestors(NSString *normPath) {
+    if (!normPath.length) return nil;
+    NSString *cur = normPath;
+    for (int depth = 0; depth < 24 && cur.length > 1; depth++) {
+        NSString *ext = cur.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"app"] || [ext isEqualToString:@"appex"]) {
+            NSString *infoPath = [cur stringByAppendingPathComponent:@"Info.plist"];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+            NSString *bid = [info[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? info[@"CFBundleIdentifier"] : nil;
+            if (MCPAMBundleIdIsApple(bid)) {
+                return bid;
+            }
+        }
+        NSString *parent = [cur stringByDeletingLastPathComponent];
+        if (!parent.length || [parent isEqualToString:cur]) break;
+        cur = parent;
+    }
+    return nil;
+}
+
+static BOOL MCPAMCheckCodeSignatureBlob(const uint8_t *base, size_t fileLen, uint64_t csOff, uint64_t csSize, NSString **outReason) {
+    if (csSize < 12 || csOff > fileLen || csSize > fileLen - csOff) return NO;
+    const uint8_t *blob = base + csOff;
+    uint32_t magic = MCPAMReadBE32(blob);
+    uint32_t sbLen = MCPAMReadBE32(blob + 4);
+    uint32_t count = MCPAMReadBE32(blob + 8);
+    if (magic != CSMAGIC_EMBEDDED_SIGNATURE || sbLen > csSize || sbLen < 12) return NO;
+    if (count > 256 || (uint64_t)12 + (uint64_t)count * 8 > sbLen) return NO;
+
+    BOOL hasCMSSlot = NO;
+    BOOL hasAppleCDIdent = NO;
+    BOOL hasPlatformFlag = NO;
+    NSString *matchedIdent = nil;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t slotType = MCPAMReadBE32(blob + 12 + i * 8);
+        uint32_t slotOff = MCPAMReadBE32(blob + 12 + i * 8 + 4);
+        if (slotOff >= sbLen) continue;
+        if (slotType == CSSLOT_SIGNATURESLOT) {
+            if (sbLen - slotOff >= 8) {
+                uint32_t cmsLen = MCPAMReadBE32(blob + slotOff + 4);
+                if (cmsLen > 8 && cmsLen <= sbLen - slotOff) {
+                    hasCMSSlot = YES;
+                }
+            }
+            continue;
+        }
+        BOOL isCD = (slotType == CSSLOT_CODEDIRECTORY) ||
+                    (slotType >= CSSLOT_ALTERNATE_CODEDIRECTORIES && slotType < CSSLOT_ALTERNATE_CODEDIRECTORIES_LIMIT);
+        if (!isCD) continue;
+        if (sbLen - slotOff < 24) continue;
+        const uint8_t *cd = blob + slotOff;
+        uint32_t cdMagic = MCPAMReadBE32(cd);
+        uint32_t cdLen = MCPAMReadBE32(cd + 4);
+        uint32_t cdVer = MCPAMReadBE32(cd + 8);
+        uint32_t cdFlags = MCPAMReadBE32(cd + 12);
+        uint32_t identOff = MCPAMReadBE32(cd + 20);
+        if (cdMagic != CSMAGIC_CODEDIRECTORY || cdLen < 24 || cdLen > sbLen - slotOff) continue;
+        if ((cdFlags & CS_PLATFORM_BINARY) != 0) {
+            hasPlatformFlag = YES;
+        }
+        if (cdVer >= 0x20400 && cdLen >= 37) {
+            uint8_t plat = cd[36];
+            if (plat != 0) {
+                hasPlatformFlag = YES;
+            }
+        }
+        if (identOff > 0 && identOff < cdLen) {
+            size_t maxIdent = cdLen - identOff;
+            if (maxIdent > 512) maxIdent = 512;
+            const char *rawIdent = (const char *)(cd + identOff);
+            size_t slen = strnlen(rawIdent, maxIdent);
+            if (slen > 0 && slen < maxIdent) {
+                NSString *ident = [[NSString alloc] initWithBytes:rawIdent length:slen encoding:NSUTF8StringEncoding];
+                if (MCPAMBundleIdIsApple(ident)) {
+                    hasAppleCDIdent = YES;
+                    matchedIdent = ident;
+                }
+            }
+        }
+    }
+
+    if (hasPlatformFlag) {
+        if (outReason) *outReason = @"Mach-O carries CS_PLATFORM_BINARY/platform signature";
+        return YES;
+    }
+    if (hasCMSSlot && hasAppleCDIdent) {
+        if (outReason) *outReason = [NSString stringWithFormat:@"Mach-O carries Apple CMS signature (%@)", matchedIdent ?: @"com.apple.*"];
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL MCPAMCheckMachOSliceSignature(const uint8_t *base, size_t fileLen, uint64_t sliceOff, uint64_t sliceSize, NSString **outReason) {
+    if (sliceOff > fileLen || sliceSize > fileLen - sliceOff || sliceSize < 32) return NO;
+    const uint8_t *m = base + sliceOff;
+    uint32_t magic = 0;
+    memcpy(&magic, m, sizeof(magic));
+    BOOL is64 = NO;
+    BOOL swap = NO;
+    if (magic == MH_MAGIC_64) { is64 = YES; swap = NO; }
+    else if (magic == MH_CIGAM_64) { is64 = YES; swap = YES; }
+    else if (magic == MH_MAGIC) { is64 = NO; swap = NO; }
+    else if (magic == MH_CIGAM) { is64 = NO; swap = YES; }
+    else return NO;
+
+    size_t hdrSize = is64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header);
+    if (sliceSize < hdrSize) return NO;
+    uint32_t ncmds = MCPAMReadHost32(m + 16, swap);
+    uint32_t sizeofcmds = MCPAMReadHost32(m + 20, swap);
+    if (sizeofcmds > sliceSize - hdrSize || ncmds > 4096) return NO;
+
+    uint64_t cur = hdrSize;
+    uint64_t end = hdrSize + sizeofcmds;
+    for (uint32_t i = 0; i < ncmds && cur + 8 <= end; i++) {
+        uint32_t cmd = MCPAMReadHost32(m + cur, swap);
+        uint32_t cmdsize = MCPAMReadHost32(m + cur + 4, swap);
+        if (cmdsize < 8 || cmdsize > end - cur) break;
+        if (cmd == LC_CODE_SIGNATURE && cmdsize >= 16) {
+            uint32_t dataoff = MCPAMReadHost32(m + cur + 8, swap);
+            uint32_t datasize = MCPAMReadHost32(m + cur + 12, swap);
+            if (dataoff <= sliceSize && datasize <= sliceSize - dataoff) {
+                if (MCPAMCheckCodeSignatureBlob(base, fileLen, sliceOff + dataoff, datasize, outReason)) {
+                    return YES;
+                }
+            }
+        }
+        cur += cmdsize;
+    }
+    return NO;
+}
+
+static BOOL MCPAMMachOHasApplePlatformOrCMSSignature(NSString *path, NSString **outReason) {
+    if (!path.length) return NO;
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) {
+        return NO;
+    }
+    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!data || data.length < 32) return NO;
+    const uint8_t *base = (const uint8_t *)data.bytes;
+    size_t fileLen = data.length;
+    uint32_t beMagic = MCPAMReadBE32(base);
+    if (beMagic == FAT_MAGIC || beMagic == FAT_CIGAM) {
+        uint32_t nfat = MCPAMReadBE32(base + 4);
+        if (nfat > 16) return NO;
+        size_t stride = 20;
+        if (8 + (size_t)nfat * stride > fileLen) return NO;
+        for (uint32_t i = 0; i < nfat; i++) {
+            uint64_t off = MCPAMReadBE32(base + 8 + i * stride + 8);
+            uint64_t sz = MCPAMReadBE32(base + 8 + i * stride + 12);
+            if (MCPAMCheckMachOSliceSignature(base, fileLen, off, sz, outReason)) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+    if (beMagic == FAT_MAGIC_64 || beMagic == FAT_CIGAM_64) {
+        uint32_t nfat = MCPAMReadBE32(base + 4);
+        if (nfat > 16 || 8 + (size_t)nfat * 32 > fileLen) return NO;
+        for (uint32_t i = 0; i < nfat; i++) {
+            uint64_t off = MCPAMReadBE64(base + 8 + i * 32 + 8);
+            uint64_t sz = MCPAMReadBE64(base + 8 + i * 32 + 16);
+            if (MCPAMCheckMachOSliceSignature(base, fileLen, off, sz, outReason)) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+    return MCPAMCheckMachOSliceSignature(base, fileLen, 0, fileLen, outReason);
+}
+
 static BOOL MCPAMIsProtectedTarget(NSString *path, NSString **error) {
     if (!path.length) {
         if (error) *error = @"empty target path";
         return YES;
     }
     NSString *norm = [path stringByStandardizingPath] ?: path;
+    NSString *realNorm = norm;
+    char resolvedBuf[PATH_MAX];
+    if (realpath(norm.fileSystemRepresentation, resolvedBuf) != NULL) {
+        NSString *rp = [NSString stringWithUTF8String:resolvedBuf];
+        if (rp.length > 0) realNorm = [rp stringByStandardizingPath] ?: rp;
+    }
+
     if ([norm containsString:@"/SpringBoard.app/"] ||
+        [realNorm containsString:@"/SpringBoard.app/"] ||
         [norm hasSuffix:@"/SpringBoard"] ||
-        [norm hasPrefix:@"/System/"] ||
-        [norm hasPrefix:@"/usr/sbin/"] ||
+        [realNorm hasSuffix:@"/SpringBoard"] ||
         [norm isEqualToString:@"/var/mobile/Library/ios-mcp/frida/gadget.dylib"] ||
         [norm isEqualToString:@"/private/var/mobile/Library/ios-mcp/frida/gadget.dylib"] ||
         [norm isEqualToString:@"/var/mobile/Library/ios-mcp/frida/gadget.dylib.xz"] ||
         [norm isEqualToString:@"/private/var/mobile/Library/ios-mcp/frida/gadget.dylib.xz"]) {
         if (error) *error = [NSString stringWithFormat:@"refusing to modify protected target: %@", path];
+        return YES;
+    }
+
+    if (gMCPAMAllowAppleSystemTarget) {
+        return NO;
+    }
+
+    if (MCPAMIsAppleSystemPrefixPath(norm) || MCPAMIsAppleSystemPrefixPath(realNorm)) {
+        if (error) *error = [NSString stringWithFormat:@"refusing to modify Apple system path without --allow-apple-system-target: %@", path];
+        return YES;
+    }
+
+    NSString *appleBid = MCPAMFindAppleBundleIdInAncestors(norm) ?: MCPAMFindAppleBundleIdInAncestors(realNorm);
+    if (appleBid.length > 0) {
+        if (error) *error = [NSString stringWithFormat:@"refusing to modify Apple system bundle (%@) without --allow-apple-system-target: %@", appleBid, path];
+        return YES;
+    }
+
+    NSString *sigReason = nil;
+    if (MCPAMMachOHasApplePlatformOrCMSSignature(realNorm, &sigReason) ||
+        (![realNorm isEqualToString:norm] && MCPAMMachOHasApplePlatformOrCMSSignature(norm, &sigReason))) {
+        if (error) *error = [NSString stringWithFormat:@"refusing to modify %@ without --allow-apple-system-target: %@", sigReason ?: @"Apple-signed Mach-O", path];
         return YES;
     }
     return NO;
@@ -273,7 +547,6 @@ static BOOL MCPAMWriteFreshVnode(NSData *data,
     fsync(fd);
     close(fd);
 
-    unlink(dstFS);
     if (rename(tmpFS, dstFS) != 0) {
         int e = errno;
         unlink(tmpFS);
@@ -292,6 +565,102 @@ static BOOL MCPAMWriteFreshVnode(NSData *data,
 // jailbreak trust cache via jbctl. The cdhash is content-derived, so registering the
 // staged copy here covers the identical bytes once they are moved into place.
 // mcp-appmod runs as root (via mcp-root), which jbctl trustcache add requires.
+
+static BOOL MCPAMCopyFileAtomicByteForByte(NSString *srcPath,
+                                           NSString *destPath,
+                                           mode_t mode,
+                                           uid_t uid,
+                                           gid_t gid,
+                                           BOOL applyOwner,
+                                           NSString **error) {
+    if (!srcPath.length || !destPath.length) {
+        if (error) *error = @"invalid source or destination path";
+        return NO;
+    }
+    struct stat srcSt;
+    if (stat(srcPath.fileSystemRepresentation, &srcSt) != 0 || !S_ISREG(srcSt.st_mode) || srcSt.st_size <= 0) {
+        if (error) *error = [NSString stringWithFormat:@"source backup missing or empty: %@", srcPath];
+        return NO;
+    }
+    int inFd = open(srcPath.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (inFd < 0) {
+        if (error) *error = [NSString stringWithFormat:@"open(%@) failed: %s", srcPath, strerror(errno)];
+        return NO;
+    }
+    NSString *dir = [destPath stringByDeletingLastPathComponent];
+    NSString *tmpPath = [dir stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@".mcp_restore_%d_%@", getpid(), [NSUUID UUID].UUIDString]];
+    const char *tmpFS = tmpPath.fileSystemRepresentation;
+    const char *dstFS = destPath.fileSystemRepresentation;
+    int outFd = open(tmpFS, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    if (outFd < 0) {
+        int e = errno;
+        close(inFd);
+        if (error) *error = [NSString stringWithFormat:@"open(%@) failed: %s", tmpPath, strerror(e)];
+        return NO;
+    }
+    uint8_t buf[65536];
+    off_t totalWritten = 0;
+    while (1) {
+        ssize_t n = read(inFd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(inFd);
+            close(outFd);
+            unlink(tmpFS);
+            if (error) *error = [NSString stringWithFormat:@"read(%@) failed: %s", srcPath, strerror(e)];
+            return NO;
+        }
+        if (n == 0) break;
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(outFd, buf + off, (size_t)n - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                close(inFd);
+                close(outFd);
+                unlink(tmpFS);
+                if (error) *error = [NSString stringWithFormat:@"write(%@) failed: %s", tmpPath, strerror(e)];
+                return NO;
+            }
+            off += (size_t)w;
+            totalWritten += w;
+        }
+    }
+    close(inFd);
+    if (totalWritten != srcSt.st_size) {
+        close(outFd);
+        unlink(tmpFS);
+        if (error) *error = [NSString stringWithFormat:@"short restore copy (%lld/%lld bytes)", (long long)totalWritten, (long long)srcSt.st_size];
+        return NO;
+    }
+    fchmod(outFd, mode);
+    if (applyOwner) {
+        fchown(outFd, uid, gid);
+    }
+    if (fsync(outFd) != 0) {
+        int e = errno;
+        close(outFd);
+        unlink(tmpFS);
+        if (error) *error = [NSString stringWithFormat:@"fsync(%@) failed: %s", tmpPath, strerror(e)];
+        return NO;
+    }
+    close(outFd);
+    if (rename(tmpFS, dstFS) != 0) {
+        int e = errno;
+        unlink(tmpFS);
+        if (error) *error = [NSString stringWithFormat:@"rename(%@ -> %@) failed: %s", tmpPath, destPath, strerror(e)];
+        return NO;
+    }
+    chmod(dstFS, mode);
+    if (applyOwner) {
+        chown(dstFS, uid, gid);
+    }
+    return YES;
+}
+
 static void MCPAMRegisterTrust(NSString *workDir, NSString *stageFileName) {
     NSString *jbctlPath = MCPAMResolveJBTool(@"/usr/bin/jbctl");
     if (!MCPAMIsExecutable(jbctlPath)) {
@@ -346,10 +715,24 @@ static BOOL MCPAMSignStageBinary(NSString *workDir,
 
     NSMutableArray *signArguments = [NSMutableArray arrayWithObject:signFlag];
     NSString *applicationID = entitlements[@"application-identifier"];
-    if ([applicationID isKindOfClass:NSString.class]) {
-        NSRange dot = [applicationID rangeOfString:@"."];
-        if (dot.location != NSNotFound && dot.location + 1 < applicationID.length) {
-            NSString *identifier = [applicationID substringFromIndex:dot.location + 1];
+    if ([applicationID isKindOfClass:NSString.class] && applicationID.length > 0 &&
+        ![applicationID isEqualToString:@"*"] &&
+        [applicationID rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location == NSNotFound) {
+        NSString *identifier = applicationID;
+        if (applicationID.length > 11 && [applicationID characterAtIndex:10] == '.') {
+            BOOL validTeamID = YES;
+            for (NSUInteger idx = 0; idx < 10; idx++) {
+                unichar ch = [applicationID characterAtIndex:idx];
+                if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
+                    validTeamID = NO;
+                    break;
+                }
+            }
+            if (validTeamID) {
+                identifier = [applicationID substringFromIndex:11];
+            }
+        }
+        if (identifier.length > 0) {
             [signArguments addObject:[@"-I" stringByAppendingString:identifier]];
         }
     }
@@ -420,9 +803,7 @@ static BOOL MCPAMIsBinaryEncryptedAndHealIfNeeded(NSString *binaryPath) {
         mode_t mode = hasStat ? (st.st_mode & 07777) : 0755;
         uid_t uid = hasStat ? st.st_uid : 0;
         gid_t gid = hasStat ? st.st_gid : 0;
-        NSData *origBytes = [NSData dataWithContentsOfFile:origPath];
-        if (origBytes.length) {
-            MCPAMWriteFreshVnode(origBytes, binaryPath, mode, uid, gid, hasStat, NULL);
+        if (MCPAMCopyFileAtomicByteForByte(origPath, binaryPath, mode, uid, gid, hasStat, NULL)) {
             unlink(origPath.fileSystemRepresentation);
         }
         return YES;
@@ -579,7 +960,21 @@ static NSString *MCPAMNormalizeUnixSocketPath(NSString *socketPath) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        const char **filteredArgv = calloc((size_t)(argc > 0 ? argc : 1) + 1, sizeof(const char *));
+        int filteredArgc = 0;
+        for (int i = 0; i < argc; i++) {
+            if (i > 0 && argv[i] && strcmp(argv[i], "--allow-apple-system-target") == 0) {
+                gMCPAMAllowAppleSystemTarget = YES;
+                continue;
+            }
+            filteredArgv[filteredArgc++] = argv[i];
+        }
+        filteredArgv[filteredArgc] = NULL;
+        argc = filteredArgc;
+        argv = filteredArgv;
+
         if (argc < 2) {
+            free(filteredArgv);
             return MCPAMFail(@"usage: mcp-appmod <subcommand> ...");
         }
         NSString *cmd = [NSString stringWithUTF8String:argv[1]];
@@ -619,6 +1014,8 @@ int main(int argc, const char *argv[]) {
         if ([cmd isEqualToString:@"write-plist"]) {
             if (argc < 4) return MCPAMFail(@"usage: mcp-appmod write-plist <dest> <src_tmp>");
             NSString *dest = MCPAMResolveOutputPath([NSString stringWithUTF8String:argv[2]]);
+            NSString *protErr = nil;
+            if (MCPAMIsProtectedTarget(dest, &protErr)) return MCPAMFail(protErr);
             NSString *src = MCPAMResolveExistingPath([NSString stringWithUTF8String:argv[3]]);
             NSData *data = [NSData dataWithContentsOfFile:src];
             if (!data) return MCPAMFail(@"cannot read temporary plist data");
@@ -1011,26 +1408,10 @@ int main(int argc, const char *argv[]) {
                 if (!MCPAMPathExists(origPath)) {
                     return MCPAMFail(@"no .mcp_orig backup found to restore");
                 }
-                NSDictionary *origEnt = MCPAMExtractExistingEntitlements(origPath);
-                NSString *workDir = MCPAMCreateWorkDir(&err);
-                if (!workDir) return MCPAMFail(err);
-                @try {
-                    NSString *stageMain = [workDir stringByAppendingPathComponent:@"main.bin"];
-                    NSData *origData = [NSData dataWithContentsOfFile:origPath];
-                    if (!origData.length || ![origData writeToFile:stageMain options:NSDataWritingAtomic error:nil]) {
-                        return MCPAMFail(@"failed to stage .mcp_orig backup");
-                    }
-                    if (!MCPAMSignStageBinary(workDir, @"main.bin", origEnt, &err)) {
-                        return MCPAMFail(err);
-                    }
-                    NSData *signedOrig = [NSData dataWithContentsOfFile:stageMain];
-                    if (!MCPAMWriteFreshVnode(signedOrig, binaryPath, origMode, st.st_uid, st.st_gid, YES, &err)) {
-                        return MCPAMFail(err);
-                    }
-                    unlink(origPath.fileSystemRepresentation);
-                } @finally {
-                    [[NSFileManager defaultManager] removeItemAtPath:workDir error:nil];
+                if (!MCPAMCopyFileAtomicByteForByte(origPath, binaryPath, origMode, st.st_uid, st.st_gid, YES, &err)) {
+                    return MCPAMFail(err ?: @"failed to restore .mcp_orig byte-for-byte");
                 }
+                unlink(origPath.fileSystemRepresentation);
                 if (deleteStaged && dylibMatch.length > 0) {
                     NSString *cand = [frameworksDir stringByAppendingPathComponent:dylibMatch.lastPathComponent];
                     if (MCPAMPathExists(cand) && unlink(cand.fileSystemRepresentation) == 0) {
@@ -1042,6 +1423,8 @@ int main(int argc, const char *argv[]) {
                     @"result": @{
                         @"binary_path": binaryPath,
                         @"restored_from_backup": @YES,
+                        @"restored_byte_for_byte": @YES,
+                        @"signed": @NO,
                         @"deleted_staged_files": deletedFiles
                     }
                 });
@@ -1706,33 +2089,8 @@ int main(int argc, const char *argv[]) {
                         mode_t mode = hasStat ? (st.st_mode & 07777) : 0755;
                         uid_t uid = hasStat ? st.st_uid : 0;
                         gid_t gid = hasStat ? st.st_gid : 0;
-                        if (MCPAMIsMachOEncrypted(origPath)) {
-                            NSData *origBytes = [NSData dataWithContentsOfFile:origPath];
-                            if (origBytes.length) {
-                                MCPAMWriteFreshVnode(origBytes, mainPath, mode, uid, gid, hasStat, NULL);
-                                [restoredBinaries addObject:mainPath];
-                            }
-                            unlink(origPath.fileSystemRepresentation);
-                        } else {
-                            NSDictionary *origEnt = MCPAMExtractExistingEntitlements(origPath);
-                            NSString *workDir = MCPAMCreateWorkDir(NULL);
-                            if (workDir) {
-                                NSString *stageMain = [workDir stringByAppendingPathComponent:@"main.bin"];
-                                NSData *origBytes = [NSData dataWithContentsOfFile:origPath];
-                                if (origBytes.length && [origBytes writeToFile:stageMain options:NSDataWritingAtomic error:nil]) {
-                                    if (MCPAMSignStageBinary(workDir, @"main.bin", origEnt, NULL)) {
-                                        NSData *signedBytes = [NSData dataWithContentsOfFile:stageMain];
-                                        if (signedBytes.length) {
-                                            MCPAMWriteFreshVnode(signedBytes, mainPath, mode, uid, gid, hasStat, NULL);
-                                            [restoredBinaries addObject:mainPath];
-                                        }
-                                    } else {
-                                        MCPAMWriteFreshVnode(origBytes, mainPath, mode, uid, gid, hasStat, NULL);
-                                        [restoredBinaries addObject:mainPath];
-                                    }
-                                }
-                                [fm removeItemAtPath:workDir error:nil];
-                            }
+                        if (MCPAMCopyFileAtomicByteForByte(origPath, mainPath, mode, uid, gid, hasStat, NULL)) {
+                            [restoredBinaries addObject:mainPath];
                             unlink(origPath.fileSystemRepresentation);
                         }
                     }

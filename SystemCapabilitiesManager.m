@@ -10,6 +10,7 @@
 #import "MCPProcessUtil.h"
 #import "IOSMCPPreferences.h"
 #import "MCPServer.h"
+#import "src/state/MCPAppSnapshot.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -216,174 +217,26 @@ static NSDictionary<NSString *, NSDictionary *> *MCPBuildContainerManifest(NSStr
         if (error) *error = @"bundle_id is required";
         return nil;
     }
-    NSString *action = [args[@"action"] isKindOfClass:NSString.class] ? [args[@"action"] lowercaseString] : @"create";
-    NSString *rawCpId = [args[@"checkpoint_id"] isKindOfClass:NSString.class] && [args[@"checkpoint_id"] length]
-        ? args[@"checkpoint_id"]
-        : ([args[@"name"] isKindOfClass:NSString.class] && [args[@"name"] length] ? args[@"name"] : @"default");
-    NSString *cpId = [[rawCpId componentsSeparatedByCharactersInSet:
-                       [[NSCharacterSet characterSetWithCharactersInString:
-                         @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"] invertedSet]]
-                      componentsJoinedByString:@"_"];
-    if (!cpId.length) cpId = @"default";
+    NSMutableDictionary *mapped = [NSMutableDictionary dictionaryWithDictionary:(args ?: @{})];
+    mapped[@"bundle_id"] = bundleId;
 
-    NSDictionary *appInfo = [[AppManager sharedInstance] appInfoForBundleId:bundleId error:error];
-    NSString *dataContainer = appInfo[@"data_container"] ?: appInfo[@"data_container_path"];
-    if (!dataContainer.length) {
-        if (error && !*error) *error = @"App data container not found";
-        return nil;
+    NSString *action = [mapped[@"action"] isKindOfClass:NSString.class]
+        ? [[mapped[@"action"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
+        : @"";
+    if (!action.length || [action isEqualToString:@"save"]) {
+        action = @"create";
+    }
+    mapped[@"action"] = action;
+
+    if (!mapped[@"checkpoint_id"] && [mapped[@"name"] isKindOfClass:NSString.class] && [mapped[@"name"] length]) {
+        mapped[@"checkpoint_id"] = mapped[@"name"];
+    }
+    if (!mapped[@"snapshot_id"] && !mapped[@"checkpoint_id"] &&
+        ([action isEqualToString:@"create"] || [action isEqualToString:@"restore"] || [action isEqualToString:@"diff"] || [action isEqualToString:@"delete"])) {
+        mapped[@"checkpoint_id"] = @"default";
     }
 
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *bundleCpRoot = [self checkpointsDirForBundleId:bundleId];
-    NSString *cpDir = [bundleCpRoot stringByAppendingPathComponent:cpId];
-
-    if ([action isEqualToString:@"list"]) {
-        NSArray *items = [fm contentsOfDirectoryAtPath:bundleCpRoot error:NULL] ?: @[];
-        return @{@"bundle_id": bundleId, @"action": @"list", @"checkpoints": items};
-    }
-
-    if ([action isEqualToString:@"delete"]) {
-        [fm removeItemAtPath:cpDir error:NULL];
-        return @{@"bundle_id": bundleId, @"action": @"delete", @"checkpoint_id": cpId, @"deleted": @YES};
-    }
-
-    if ([action isEqualToString:@"create"]) {
-        [fm removeItemAtPath:cpDir error:NULL];
-        NSString *snapRoot = [cpDir stringByAppendingPathComponent:@"container"];
-        [fm createDirectoryAtPath:snapRoot withIntermediateDirectories:YES attributes:nil error:NULL];
-
-        for (NSString *sub in @[@"Documents", @"Library", @"tmp"]) {
-            NSString *src = [dataContainer stringByAppendingPathComponent:sub];
-            NSString *dst = [snapRoot stringByAppendingPathComponent:sub];
-            if ([fm fileExistsAtPath:src]) {
-                [fm copyItemAtPath:src toPath:dst error:NULL];
-            }
-        }
-
-        NSDictionary *kc = [[KeychainManager sharedInstance] getKeychainItemsWithArgs:@{@"service": bundleId, @"limit": @200} error:NULL];
-        NSArray *kcItems = [kc[@"items"] isKindOfClass:NSArray.class] ? kc[@"items"] : @[];
-        [[NSJSONSerialization dataWithJSONObject:kcItems options:NSJSONWritingPrettyPrinted error:NULL]
-            writeToFile:[cpDir stringByAppendingPathComponent:@"keychain.json"] atomically:YES];
-
-        NSDictionary *manifest = MCPBuildContainerManifest(dataContainer);
-        [[NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:NULL]
-            writeToFile:[cpDir stringByAppendingPathComponent:@"manifest.json"] atomically:YES];
-
-        return @{
-            @"bundle_id": bundleId,
-            @"action": @"create",
-            @"checkpoint_id": cpId,
-            @"checkpoint_path": cpDir,
-            @"files_recorded": @(manifest.count),
-            @"keychain_items_recorded": @(kcItems.count),
-            @"created_at": @([[NSDate date] timeIntervalSince1970])
-        };
-    }
-
-    if ([action isEqualToString:@"diff"]) {
-        NSString *manifestPath = [cpDir stringByAppendingPathComponent:@"manifest.json"];
-        NSData *mData = [NSData dataWithContentsOfFile:manifestPath];
-        if (!mData) {
-            if (error) *error = [NSString stringWithFormat:@"Checkpoint '%@' not found", cpId];
-            return nil;
-        }
-        NSDictionary *oldManifest = [NSJSONSerialization JSONObjectWithData:mData options:0 error:NULL] ?: @{};
-        NSDictionary *nowManifest = MCPBuildContainerManifest(dataContainer);
-
-        NSMutableArray *added = [NSMutableArray array];
-        NSMutableArray *modified = [NSMutableArray array];
-        NSMutableArray *deleted = [NSMutableArray array];
-
-        for (NSString *path in nowManifest) {
-            NSDictionary *oldEntry = oldManifest[path];
-            NSDictionary *nowEntry = nowManifest[path];
-            if (!oldEntry) {
-                [added addObject:path];
-            } else if (![oldEntry[@"hash"] isEqual:nowEntry[@"hash"]]) {
-                [modified addObject:@{
-                    @"path": path,
-                    @"old_size": oldEntry[@"size"] ?: @0,
-                    @"new_size": nowEntry[@"size"] ?: @0
-                }];
-            }
-        }
-        for (NSString *path in oldManifest) {
-            if (!nowManifest[path]) [deleted addObject:path];
-        }
-
-        return @{
-            @"bundle_id": bundleId,
-            @"action": @"diff",
-            @"checkpoint_id": cpId,
-            @"added_files": added,
-            @"modified_files": modified,
-            @"deleted_files": deleted,
-            @"total_changes": @(added.count + modified.count + deleted.count)
-        };
-    }
-
-    if ([action isEqualToString:@"restore"]) {
-        NSString *snapRoot = [cpDir stringByAppendingPathComponent:@"container"];
-        if (![fm fileExistsAtPath:snapRoot]) {
-            if (error) *error = [NSString stringWithFormat:@"Checkpoint '%@' not found", cpId];
-            return nil;
-        }
-        [[AppManager sharedInstance] killApp:bundleId error:NULL];
-        usleep(200 * 1000);
-
-        NSUInteger restoredDirs = 0;
-        for (NSString *sub in @[@"Documents", @"Library", @"tmp"]) {
-            NSString *src = [snapRoot stringByAppendingPathComponent:sub];
-            NSString *dst = [dataContainer stringByAppendingPathComponent:sub];
-            if ([fm fileExistsAtPath:src]) {
-                [fm removeItemAtPath:dst error:NULL];
-                if ([fm copyItemAtPath:src toPath:dst error:NULL]) restoredDirs++;
-            }
-        }
-
-        NSUInteger restoredKc = 0;
-        NSString *kcPath = [cpDir stringByAppendingPathComponent:@"keychain.json"];
-        NSData *kcData = [NSData dataWithContentsOfFile:kcPath];
-        if (kcData) {
-            NSArray *kcItems = [NSJSONSerialization JSONObjectWithData:kcData options:0 error:NULL];
-            if ([kcItems isKindOfClass:NSArray.class]) {
-                for (NSDictionary *item in kcItems) {
-                    if (![item isKindOfClass:NSDictionary.class]) continue;
-                    NSString *svc = item[@"service"] ?: bundleId;
-                    NSString *acct = item[@"account"];
-                    NSString *val = item[@"value"] ?: item[@"data_utf8"];
-                    NSString *valB64 = item[@"data_base64"];
-                    if (acct && (val || valB64)) {
-                        NSMutableDictionary *setArgs = [NSMutableDictionary dictionaryWithDictionary:@{
-                            @"service": svc,
-                            @"account": acct
-                        }];
-                        if (val) setArgs[@"value"] = val;
-                        if (valB64) setArgs[@"data_base64"] = valB64;
-                        if (item[@"access_group"]) setArgs[@"access_group"] = item[@"access_group"];
-                        if ([[KeychainManager sharedInstance] setKeychainItemWithArgs:setArgs error:NULL]) {
-                            restoredKc++;
-                        }
-                    }
-                }
-            }
-        }
-
-        if ([args[@"relaunch"] boolValue]) {
-            [[AppManager sharedInstance] launchApp:bundleId error:NULL];
-        }
-        return @{
-            @"bundle_id": bundleId,
-            @"action": @"restore",
-            @"checkpoint_id": cpId,
-            @"restored_directories": @(restoredDirs),
-            @"restored_keychain_items": @(restoredKc),
-            @"restored": @YES
-        };
-    }
-
-    if (error) *error = [NSString stringWithFormat:@"Unknown checkpoint action: %@", action];
-    return nil;
+    return [[MCPAppSnapshot sharedInstance] handleCheckpointAliasWithArgs:mapped error:error];
 }
 
 #pragma mark - [Upgrade 13] virtual_camera_and_mic_feed

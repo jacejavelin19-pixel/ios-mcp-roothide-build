@@ -95,14 +95,12 @@ start_helperd() {
     mkdir -p "$ld_dir" 2>/dev/null || true
     plist="${ld_dir}/com.witchan.ios-mcp.helperd.plist"
 
-    # Emit the plist in the same shape RootHide's own auto-starting daemons use
-    # (e.g. us.diatr.shshd): a `Program` key holding the full jbroot path, plus
-    # POSIXSpawnType/ProcessType Interactive. RootHide rewrites the jbroot prefix
-    # of `Program` in every `__Patched` plist on each jailbreak, and only loads
-    # daemons that carry this shape at boot — a plist with the path only in
-    # ProgramArguments gets its path patched but is NOT auto-bootstrapped, which
-    # is why the daemon did not come up on its own after a re-jailbreak.
-    cat > "$plist" <<EOF
+    # Normalize helper_abs to ensure no stale jbroot prefix survives when dpkg
+    # re-runs postinst after a RootHide re-jailbreak. Always emit BOTH `Program`
+    # and `ProgramArguments[0]` with the verified live path, written atomically.
+    # Also refresh /Library/LaunchDaemons copy if it points to the same label.
+    plist_tmp="${plist}.tmp.$$"
+    cat > "$plist_tmp" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -132,23 +130,38 @@ start_helperd() {
 </dict>
 </plist>
 EOF
-    chown 0:0 "$plist" 2>/dev/null || true
-    chmod 0644 "$plist" 2>/dev/null || true
+    chown 0:0 "$plist_tmp" 2>/dev/null || true
+    chmod 0644 "$plist_tmp" 2>/dev/null || true
+    mv -f "$plist_tmp" "$plist" 2>/dev/null || true
+    if command -v plutil >/dev/null 2>&1 && [ -f "$plist" ]; then
+        plutil -replace Program -string "${helper_abs}" "$plist" >/dev/null 2>&1 || true
+        plutil -replace ProgramArguments -json '["'"${helper_abs}"'"]' "$plist" >/dev/null 2>&1 || true
+    fi
+    if [ -f "/Library/LaunchDaemons/com.witchan.ios-mcp.helperd.plist" ] && [ "$plist" != "/Library/LaunchDaemons/com.witchan.ios-mcp.helperd.plist" ]; then
+        cp -f "$plist" "/Library/LaunchDaemons/com.witchan.ios-mcp.helperd.plist" 2>/dev/null || true
+        chown 0:0 "/Library/LaunchDaemons/com.witchan.ios-mcp.helperd.plist" 2>/dev/null || true
+        chmod 0644 "/Library/LaunchDaemons/com.witchan.ios-mcp.helperd.plist" 2>/dev/null || true
+    fi
 
-    # Register with launchd so it comes up in launchd's own (system) namespace
-    # where the daemon's socket is reachable by the server. Always wait in a
-    # detached subshell for the parent dpkg process ($PPID) to finish before
-    # restarting mcp-helperd so launchctl bootout / MCPKillPreviousHelperDaemon
-    # never SIGKILLs dpkg mid-configure during self_update or tweak_deploy.
+    # Register with launchd in launchd's own (system) namespace. Boot out any
+    # stale loaded job FIRST so launchd drops the old ProgramArguments[0] path
+    # instead of failing bootstrap with EALREADY. Always wait in a detached
+    # subshell for the parent dpkg process ($PPID) to finish before restarting.
     _dpkg_pid="$PPID"
     ( _w=0
       while [ "$_w" -lt 30 ] && [ -n "$_dpkg_pid" ] && kill -0 "$_dpkg_pid" 2>/dev/null; do
           sleep 1
           _w=$((_w + 1))
       done
-      "$helper_abs" --daemon </dev/null >/dev/null 2>&1 || true
       if command -v launchctl >/dev/null 2>&1; then
-          timeout 8 launchctl bootstrap system "$plist" >/dev/null 2>&1 || true
+          timeout 8 launchctl bootout system/com.witchan.ios-mcp.helperd >/dev/null 2>&1 || true
+          timeout 8 launchctl bootout system "$plist" >/dev/null 2>&1 || true
+          sleep 1
+          if ! timeout 8 launchctl bootstrap system "$plist" >/dev/null 2>&1; then
+              "$helper_abs" --daemon </dev/null >/dev/null 2>&1 || true
+          fi
+      else
+          "$helper_abs" --daemon </dev/null >/dev/null 2>&1 || true
       fi
     ) </dev/null >/dev/null 2>&1 &
     return 0

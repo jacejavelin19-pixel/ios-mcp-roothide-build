@@ -11,7 +11,34 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MCP_SERVER_M = REPO_ROOT / "MCPServer.m"
+MCP_SERVER_M = next(
+    (p for p in (REPO_ROOT / "MCPServer.m", REPO_ROOT / "src" / "server" / "MCPServer.m") if p.is_file()),
+    REPO_ROOT / "MCPServer.m",
+)
+
+V3_TOOL_MODULE_FILES = (
+    REPO_ROOT / "src" / "appstore" / "MCPAppStoreHybrid.m",
+    REPO_ROOT / "src" / "vision" / "MCPObserveEngine.m",
+    REPO_ROOT / "src" / "vision" / "MCPActionEngine.m",
+    REPO_ROOT / "src" / "vision" / "MCPAlertWatcher.m",
+    REPO_ROOT / "src" / "state" / "MCPNotificationWatcher.m",
+    REPO_ROOT / "src" / "state" / "MCPAppSnapshot.m",
+)
+
+
+def _extract_tools_from_source(chunk: str) -> list[dict]:
+    found = []
+    for m in re.finditer(
+        r'@"name"\s*:\s*@"([^"]+)"\s*,\s*@"description"\s*:\s*((?:@?"(?:\\.|[^"\\])*"\s*)+)',
+        chunk,
+        re.S,
+    ):
+        name = m.group(1)
+        raw_desc = m.group(2)
+        parts = re.findall(r'@?"((?:\\.|[^"\\])*)"', raw_desc)
+        desc = "".join(parts).replace('\\"', '"')
+        found.append((name, desc))
+    return found
 
 
 def parse_mcp_server(src: str):
@@ -67,23 +94,29 @@ def parse_mcp_server(src: str):
             return "core"
         return "advanced"
 
-    # 3. Extract tools/list entries
+    # 3. Extract tools/list entries (+ v3.0.0 modular +toolDefinitions)
     list_start = src.find("- (NSDictionary *)handleToolsList:(id)reqId params:(NSDictionary *)params {")
     call_start = src.find("- (NSDictionary *)handleToolsCall:(id)reqId params:(NSDictionary *)params {", list_start)
     assert list_start != -1 and call_start != -1, "Could not locate handleToolsList or handleToolsCall"
     list_body = src[list_start:call_start]
 
+    raw_entries = _extract_tools_from_source(list_body)
+    for mod_path in V3_TOOL_MODULE_FILES:
+        if not mod_path.is_file():
+            continue
+        mod_src = mod_path.read_text(encoding="utf-8")
+        td_start = mod_src.find("+ (NSArray<NSDictionary *> *)toolDefinitions")
+        if td_start == -1:
+            td_start = mod_src.find("+(NSArray<NSDictionary *> *)toolDefinitions")
+        if td_start != -1:
+            # Scan through the end of the method (bounded safely by next top-level method marker or EOF)
+            td_end_m = re.search(r"\n[-+]\s*\(", mod_src[td_start + 10 :])
+            td_body = mod_src[td_start : (td_start + 10 + td_end_m.start())] if td_end_m else mod_src[td_start:]
+            raw_entries.extend(_extract_tools_from_source(td_body))
+
     tools = []
     seen = set()
-    for m in re.finditer(
-        r'@"name"\s*:\s*@"([^"]+)"\s*,\s*@"description"\s*:\s*((?:@?"(?:\\.|[^"\\])*"\s*)+)',
-        list_body,
-        re.S,
-    ):
-        name = m.group(1)
-        raw_desc = m.group(2)
-        parts = re.findall(r'@?"((?:\\.|[^"\\])*)"', raw_desc)
-        desc = "".join(parts).replace('\\"', '"')
+    for name, desc in raw_entries:
         if name not in seen:
             seen.add(name)
             tools.append(
@@ -132,9 +165,9 @@ def write_inventory(tools: list[dict], aliases: dict[str, list[str]]) -> None:
     dbg_tools = [t for t in tools if t["tier"] == "debug"]
 
     lines = [
-        "# iOS MCP (`com.witchan.ios-mcp` `v2.1.1`) — Generated Tool Inventory",
+        "# iOS MCP (`com.witchan.ios-mcp` `v3.0.0`) — Generated Tool Inventory",
         "",
-        "> Auto-generated from `MCPServer.m` by `scripts/generate_tool_docs.py`. Do not edit by hand.",
+        "> Auto-generated from `MCPServer.m` and `src/` modules by `scripts/generate_tool_docs.py`. Do not edit by hand.",
         "",
         f"- **Total Canonical Tools**: `{len(tools)}`",
         f"- **Normalized `<subsystem>_<verb>` Aliases**: `{sum(len(v) for v in aliases.values())}`",
@@ -184,7 +217,7 @@ def update_readmes(tools: list[dict]) -> None:
 
     readme_en_path = REPO_ROOT / "README_EN.md"
     readme_en_path.write_text(
-        f"# iOS MCP (`com.witchan.ios-mcp` `v2.1.1`)\n\n"
+        f"# iOS MCP (`com.witchan.ios-mcp` `v3.0.0`)\n\n"
         f"See [`README.md`](./README.md) for the complete English technical reference ({total} canonical tools across 9 subsystems), "
         f"[`docs/TOOL_INVENTORY.md`](./docs/TOOL_INVENTORY.md) for the auto-generated schema & alias catalog, and "
         f"[`prompt.txt`](./prompt.txt) for the universal AI operator prompt.\n",

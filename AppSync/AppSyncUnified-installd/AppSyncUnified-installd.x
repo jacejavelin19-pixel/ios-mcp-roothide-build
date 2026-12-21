@@ -77,7 +77,7 @@ static void copyIdentifierAndEntitlements(NSString *path, NSString **identifier,
 		if ([mutableInfo objectForKey:@"application-identifier"] == nil) {
 			if ([mutableInfo objectForKey:@"com.apple.developer.team-identifier"] != nil) {
 				[mutableInfo setObject:[NSString stringWithFormat:@"%@.%@", [mutableInfo objectForKey:@"com.apple.developer.team-identifier"], bundleIdentifier] forKey:@"application-identifier"];
-			} else {
+			} else if (bundleIdentifier != nil) {
 				[mutableInfo setObject:bundleIdentifier forKey:@"application-identifier"];
 			}
 		}
@@ -110,7 +110,17 @@ DECL_FUNC(SecCertificateCopySubjectSummary, CFStringRef, SecCertificateRef certi
 	return result;
 }
 
-static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionary **info) {
+static BOOL ASU_IsAppleBundleAtPath(NSString *path) {
+	if (!path.length) return NO;
+	NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+	NSString *bid = [infoPlist[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? infoPlist[@"CFBundleIdentifier"] : nil;
+	return bid.length >= 10 && [[bid lowercaseString] hasPrefix:@"com.apple."];
+}
+
+static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionary **info, uintptr_t origRet) {
+	if (ASU_IsAppleBundleAtPath(path)) {
+		return origRet;
+	}
 	if (access(DPKG_PATH, F_OK) == -1) {
 		printf("You seem to have installed AppSync Unified from an APT repository that is not cydia.akemi.ai.\n");
 		printf("Please make sure that you download AppSync Unified from the official repository to ensure proper operation.\n");
@@ -153,9 +163,12 @@ static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionar
 			amfid_cdhash_t computedCdHash = {};
 
 			NSDictionary *appBundleInfoPlist = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/Info.plist", path]];
-			NSString *binaryPath = [NSString stringWithFormat:@"%@/%@", path, [appBundleInfoPlist objectForKey:@"CFBundleExecutable"]];
+			NSString *execName = [appBundleInfoPlist objectForKey:@"CFBundleExecutable"];
+			NSString *binaryPath = ([execName isKindOfClass:[NSString class]] && execName.length > 0)
+				? [path stringByAppendingPathComponent:execName]
+				: nil;
 
-			if (find_cdhash([binaryPath UTF8String], &computedCdHash)) {
+			if (binaryPath.length > 0 && find_cdhash([binaryPath UTF8String], &computedCdHash)) {
 				[fakeInfo setObject:[NSData dataWithBytes:computedCdHash length:sizeof(computedCdHash)] forKey:@"CdHash"];
 			}
 			
@@ -183,13 +196,13 @@ static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionar
 
 // iOS 14 changed the name of the symbol MISValidateSignatureAndCopyInfo to MISValidateSignatureAndCopyInfoWithProgress
 DECL_FUNC(MISValidateSignatureAndCopyInfoWithProgress, uintptr_t, NSString *path, NSDictionary *options, NSDictionary **info, uintptr_t d) {
-	original_MISValidateSignatureAndCopyInfoWithProgress(path, options, info, d);
-	return ASU_MISValidateSignatureAndCopyInfo(path, info);
+	uintptr_t origRet = original_MISValidateSignatureAndCopyInfoWithProgress(path, options, info, d);
+	return ASU_MISValidateSignatureAndCopyInfo(path, info, origRet);
 }
 
 DECL_FUNC(MISValidateSignatureAndCopyInfo, uintptr_t, NSString *path, NSDictionary *options, NSDictionary **info) {
-	original_MISValidateSignatureAndCopyInfo(path, options, info);
-	return ASU_MISValidateSignatureAndCopyInfo(path, info);
+	uintptr_t origRet = original_MISValidateSignatureAndCopyInfo(path, options, info);
+	return ASU_MISValidateSignatureAndCopyInfo(path, info, origRet);
 }
 
 %ctor {

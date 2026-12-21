@@ -14,279 +14,6 @@
 #include <math.h>
 #import <sys/stat.h>
 
-static void MCPTouchAppStoreAuthFlag(void) {
-    NSString *stamp = [NSString stringWithFormat:@"%.0f\n", [[NSDate date] timeIntervalSince1970]];
-    NSData *data = [stamp dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *jbWorkDir = MCPResolvedJailbreakPath(@"/var/mobile/Library/Caches/ios-mcp-work");
-    [[NSFileManager defaultManager] createDirectoryAtPath:jbWorkDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *jbFlag = [jbWorkDir stringByAppendingPathComponent:@"appstore-auth-active.flag"];
-    [data writeToFile:jbFlag atomically:YES];
-    chmod(jbFlag.UTF8String, 0666);
-
-    NSString *rawWorkDir = @"/var/mobile/Library/Caches/ios-mcp-work";
-    [[NSFileManager defaultManager] createDirectoryAtPath:rawWorkDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *rawFlag = [rawWorkDir stringByAppendingPathComponent:@"appstore-auth-active.flag"];
-    if (![rawFlag isEqualToString:jbFlag]) {
-        [data writeToFile:rawFlag atomically:YES];
-        chmod(rawFlag.UTF8String, 0666);
-    }
-}
-
-static NSString *MCPResolveConfiguredAppleIDPassword(NSString *explicitPassword) {
-    if ([explicitPassword isKindOfClass:[NSString class]] && explicitPassword.length > 0) {
-        return explicitPassword;
-    }
-    NSArray<NSString *> *candidates = @[
-        MCPResolvedJailbreakPath(@"/var/mobile/Library/ios-mcp/apple_id_password.txt"),
-        MCPResolvedJailbreakPath(@"/var/mobile/Library/Caches/ios-mcp-work/apple_id_password.txt"),
-        @"/var/mobile/Library/ios-mcp/apple_id_password.txt"
-    ];
-    for (NSString *path in candidates) {
-        if (path.length && [[NSFileManager defaultManager] fileExistsAtPath:path]) {
-            NSString *raw = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-            NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (trimmed.length > 0) return trimmed;
-        }
-    }
-    return nil;
-}
-
-static NSDictionary *MCPTryAutoConfirmAppStorePromptOnce(NSString *explicitPassword) {
-    static NSTimeInterval sLastPasswordTypedAt = 0;
-    NSString *password = MCPResolveConfiguredAppleIDPassword(explicitPassword);
-    // 1. Check Accessibility compact UI elements for an App Store / StoreKit confirmation button
-    __block NSDictionary *axPayload = nil;
-    dispatch_semaphore_t axSem = dispatch_semaphore_create(0);
-    [[AccessibilityManager sharedInstance] getCompactUIElementsWithMaxElements:250
-                                                                   visibleOnly:YES
-                                                                 clickableOnly:NO
-                                                                    completion:^(NSDictionary *payload, __unused NSString *error) {
-        axPayload = payload;
-        dispatch_semaphore_signal(axSem);
-    }];
-    dispatch_semaphore_wait(axSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
-
-    NSArray *elements = [axPayload[@"elements"] isKindOfClass:[NSArray class]] ? axPayload[@"elements"] : @[];
-    BOOL axHasDialogContext = NO;
-    BOOL axHasPasswordPrompt = NO;
-    for (NSDictionary *el in elements) {
-        if (![el isKindOfClass:[NSDictionary class]]) continue;
-        NSString *type = [el[@"type"] isKindOfClass:[NSString class]] ? [el[@"type"] lowercaseString] : @"";
-        if ([type containsString:@"securetextfield"]) {
-            axHasPasswordPrompt = YES;
-            axHasDialogContext = YES;
-        }
-        for (NSString *k in @[@"text", @"label", @"value", @"identifier"]) {
-            NSString *val = [el[k] isKindOfClass:[NSString class]] ? [el[k] lowercaseString] : nil;
-            if (!val.length) continue;
-            if ([val containsString:@"password"] || [val containsString:@"enter the password"]) {
-                axHasPasswordPrompt = YES;
-                axHasDialogContext = YES;
-            }
-            if ([val containsString:@"app store"] ||
-                [val isEqualToString:@"cancel"] ||
-                [val containsString:@"apple id"] ||
-                [val containsString:@"apple account"] ||
-                [val containsString:@"account"] ||
-                [val isEqualToString:@"free"] ||
-                [val containsString:@"confirm"] ||
-                [val containsString:@"redownload"]) {
-                axHasDialogContext = YES;
-            }
-        }
-    }
-
-    if (axHasDialogContext || axHasPasswordPrompt) {
-        MCPTouchAppStoreAuthFlag();
-    }
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (axHasPasswordPrompt) {
-        if (password.length > 0 && (now - sLastPasswordTypedAt) >= 14.0) {
-            sLastPasswordTypedAt = now;
-            dispatch_semaphore_t typeSem = dispatch_semaphore_create(0);
-            [[TextInputManager sharedInstance] inputText:password completion:^(__unused BOOL ok, __unused NSString *err) {
-                dispatch_semaphore_signal(typeSem);
-            }];
-            dispatch_semaphore_wait(typeSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
-            usleep(250 * 1000);
-            dispatch_semaphore_t retSem = dispatch_semaphore_create(0);
-            [[TextInputManager sharedInstance] pressKey:@"enter" completion:^(__unused BOOL ok, __unused NSString *err) {
-                dispatch_semaphore_signal(retSem);
-            }];
-            dispatch_semaphore_wait(retSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-            return @{
-                @"source": @"accessibility_password_entry",
-                @"button": @"Return (Password Submitted)",
-                @"x": @(0),
-                @"y": @(0),
-                @"timestamp": @(now)
-            };
-        }
-        return nil;
-    }
-
-    for (NSDictionary *el in elements) {
-        if (![el isKindOfClass:[NSDictionary class]]) continue;
-        NSString *matchedLabel = nil;
-        for (NSString *k in @[@"text", @"label", @"identifier"]) {
-            NSString *raw = [el[k] isKindOfClass:[NSString class]] ? el[k] : nil;
-            NSString *trim = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-            if (!trim.length) continue;
-            if ([trim isEqualToString:@"install"] ||
-                [trim isEqualToString:@"get"] ||
-                [trim isEqualToString:@"redownload"] ||
-                [trim isEqualToString:@"confirm"] ||
-                (axHasDialogContext && ([trim isEqualToString:@"buy"] || [trim isEqualToString:@"ok"] || [trim isEqualToString:@"continue"] || [trim isEqualToString:@"always require"] || [trim isEqualToString:@"require after 15 minutes"]))) {
-                matchedLabel = raw;
-                break;
-            }
-        }
-        if (!matchedLabel) continue;
-
-        double tapX = 0, tapY = 0;
-        BOOL hasTap = NO;
-        NSDictionary *tap = [el[@"tap"] isKindOfClass:[NSDictionary class]] ? el[@"tap"] : nil;
-        if ([tap[@"x"] respondsToSelector:@selector(doubleValue)] && [tap[@"y"] respondsToSelector:@selector(doubleValue)]) {
-            tapX = [tap[@"x"] doubleValue];
-            tapY = [tap[@"y"] doubleValue];
-            hasTap = YES;
-        } else if ([el[@"frame"] isKindOfClass:[NSDictionary class]]) {
-            NSDictionary *fr = el[@"frame"];
-            if ([fr[@"x"] respondsToSelector:@selector(doubleValue)] &&
-                [fr[@"y"] respondsToSelector:@selector(doubleValue)] &&
-                [fr[@"width"] respondsToSelector:@selector(doubleValue)] &&
-                [fr[@"height"] respondsToSelector:@selector(doubleValue)]) {
-                tapX = [fr[@"x"] doubleValue] + [fr[@"width"] doubleValue] * 0.5;
-                tapY = [fr[@"y"] doubleValue] + [fr[@"height"] doubleValue] * 0.5;
-                hasTap = YES;
-            }
-        }
-        if (hasTap && tapY >= 160.0 && (axHasDialogContext || tapY >= 240.0)) {
-            __block BOOL tappedOK = NO;
-            dispatch_semaphore_t tapSem = dispatch_semaphore_create(0);
-            [[IOSMCPHIDManager sharedInstance] tapAtPoint:CGPointMake(tapX, tapY) completion:^(BOOL success, __unused NSString *err) {
-                tappedOK = success;
-                dispatch_semaphore_signal(tapSem);
-            }];
-            dispatch_semaphore_wait(tapSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-            if (tappedOK) {
-                return @{
-                    @"source": @"accessibility",
-                    @"button": matchedLabel,
-                    @"x": @(tapX),
-                    @"y": @(tapY),
-                    @"timestamp": @([[NSDate date] timeIntervalSince1970])
-                };
-            }
-        }
-    }
-
-    // 2. Fallback to fast Vision OCR for out-of-process payment/confirmation sheets (StoreKitUIService / PassbookUIService)
-    NSString *ocrErr = nil;
-    NSDictionary *ocrRes = [[OCRManager sharedInstance] recognizeTextWithLanguages:@[@"en-US"]
-                                                                     minConfidence:0.35
-                                                                            region:nil
-                                                                              fast:YES
-                                                                            engine:@"vision"
-                                                                             error:&ocrErr];
-    NSArray *texts = [ocrRes[@"texts"] isKindOfClass:[NSArray class]] ? ocrRes[@"texts"] : @[];
-    if (!texts.count) return nil;
-
-    BOOL ocrHasSheetContext = NO;
-    BOOL ocrHasPasswordPrompt = NO;
-    for (NSDictionary *item in texts) {
-        if (![item isKindOfClass:[NSDictionary class]]) continue;
-        NSString *t = [item[@"text"] isKindOfClass:[NSString class]] ? [item[@"text"] lowercaseString] : @"";
-        if ([t containsString:@"password"] || [t containsString:@"enter the password"]) {
-            ocrHasPasswordPrompt = YES;
-            ocrHasSheetContext = YES;
-        }
-        if ([t containsString:@"app store"] ||
-            [t isEqualToString:@"cancel"] ||
-            [t containsString:@"account"] ||
-            [t containsString:@"apple id"] ||
-            [t containsString:@"apple account"] ||
-            [t isEqualToString:@"free"] ||
-            [t containsString:@"price"] ||
-            [t containsString:@"age"] ||
-            [t containsString:@"confirm"] ||
-            [t containsString:@"sign in"] ||
-            [t containsString:@"password"]) {
-            ocrHasSheetContext = YES;
-        }
-    }
-    if (!ocrHasSheetContext) return nil;
-    MCPTouchAppStoreAuthFlag();
-    if (ocrHasPasswordPrompt) {
-        if (password.length > 0 && (now - sLastPasswordTypedAt) >= 14.0) {
-            sLastPasswordTypedAt = now;
-            dispatch_semaphore_t typeSem = dispatch_semaphore_create(0);
-            [[TextInputManager sharedInstance] inputText:password completion:^(__unused BOOL ok, __unused NSString *err) {
-                dispatch_semaphore_signal(typeSem);
-            }];
-            dispatch_semaphore_wait(typeSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)));
-            usleep(250 * 1000);
-            dispatch_semaphore_t retSem = dispatch_semaphore_create(0);
-            [[TextInputManager sharedInstance] pressKey:@"enter" completion:^(__unused BOOL ok, __unused NSString *err) {
-                dispatch_semaphore_signal(retSem);
-            }];
-            dispatch_semaphore_wait(retSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-            return @{
-                @"source": @"vision_ocr_password_entry",
-                @"button": @"Return (Password Submitted)",
-                @"x": @(0),
-                @"y": @(0),
-                @"timestamp": @(now)
-            };
-        }
-        return nil;
-    }
-
-    for (NSDictionary *item in texts) {
-        if (![item isKindOfClass:[NSDictionary class]]) continue;
-        NSString *raw = [item[@"text"] isKindOfClass:[NSString class]] ? item[@"text"] : @"";
-        NSString *clean = [[raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
-        if (!clean.length) continue;
-
-        BOOL isConfirmBtn =
-            [clean isEqualToString:@"install"] ||
-            [clean isEqualToString:@"get"] ||
-            [clean isEqualToString:@"redownload"] ||
-            [clean isEqualToString:@"confirm"] ||
-            [clean isEqualToString:@"ok"] ||
-            [clean isEqualToString:@"continue"] ||
-            [clean isEqualToString:@"buy"];
-        if (!isConfirmBtn) continue;
-
-        NSDictionary *tap = [item[@"tap"] isKindOfClass:[NSDictionary class]] ? item[@"tap"] : nil;
-        if (![tap[@"x"] respondsToSelector:@selector(doubleValue)] || ![tap[@"y"] respondsToSelector:@selector(doubleValue)]) {
-            continue;
-        }
-        double tapX = [tap[@"x"] doubleValue];
-        double tapY = [tap[@"y"] doubleValue];
-        if (tapY < 180.0) continue;
-
-        __block BOOL tappedOK = NO;
-        dispatch_semaphore_t tapSem = dispatch_semaphore_create(0);
-        [[IOSMCPHIDManager sharedInstance] tapAtPoint:CGPointMake(tapX, tapY) completion:^(BOOL success, __unused NSString *err) {
-            tappedOK = success;
-            dispatch_semaphore_signal(tapSem);
-        }];
-        dispatch_semaphore_wait(tapSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-        if (tappedOK) {
-            return @{
-                @"source": @"vision_ocr",
-                @"button": raw,
-                @"x": @(tapX),
-                @"y": @(tapY),
-                @"timestamp": @([[NSDate date] timeIntervalSince1970])
-            };
-        }
-    }
-
-    return nil;
-}
-
 @implementation AppStoreManager
 
 + (instancetype)sharedInstance {
@@ -329,37 +56,6 @@ static NSDictionary *MCPTryAutoConfirmAppStorePromptOnce(NSString *explicitPassw
     }
     chmod(reqFile.UTF8String, 0666);
 
-    BOOL watchPrompts = ([op isEqualToString:@"install"] || [op isEqualToString:@"downgrade"]) &&
-                        (!args[@"auto_confirm"] || [args[@"auto_confirm"] boolValue]);
-    __block atomic_bool watcherStop = ATOMIC_VAR_INIT(false);
-    NSMutableArray<NSDictionary *> *confirmedPrompts = [NSMutableArray array];
-    NSLock *promptsLock = [[NSLock alloc] init];
-    NSString *explicitPassword = [args[@"password"] isKindOfClass:[NSString class]] ? args[@"password"] : ([args[@"apple_id_password"] isKindOfClass:[NSString class]] ? args[@"apple_id_password"] : nil);
-
-    if (watchPrompts) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            usleep(1200 * 1000);
-            while (!atomic_load(&watcherStop)) {
-                @autoreleasepool {
-                    NSDictionary *hit = MCPTryAutoConfirmAppStorePromptOnce(explicitPassword);
-                    if (hit) {
-                        [promptsLock lock];
-                        [confirmedPrompts addObject:hit];
-                        [promptsLock unlock];
-                        // Give the sheet 2.0s to dismiss after tapping before polling again
-                        for (int i = 0; i < 10 && !atomic_load(&watcherStop); i++) {
-                            usleep(200 * 1000);
-                        }
-                    } else {
-                        for (int i = 0; i < 6 && !atomic_load(&watcherStop); i++) {
-                            usleep(200 * 1000);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     @try {
         NSString *outStr = nil;
         NSString *runErr = nil;
@@ -374,22 +70,13 @@ static NSDictionary *MCPTryAutoConfirmAppStorePromptOnce(NSString *explicitPassw
                                           &exitCode,
                                           &runErr);
         if (!launched) {
-            NSString *helperPath = MCPResolvedJailbreakPath(@"/usr/libexec/ios-mcp/mcp-appstore");
-            launched = MCPRunProcess(helperPath,
-                                     @[@"--req", reqFile],
-                                     MCPJailbreakEnvironment(),
-                                     effectiveTimeout,
-                                     4 * 1024 * 1024,
-                                     &outStr,
-                                     &exitCode,
-                                     &runErr);
+            if (error) *error = [NSString stringWithFormat:@"mcp-root unavailable: failed to launch mcp-appstore as root (%@)", runErr ?: @"launch error"];
+            return nil;
         }
-
-        atomic_store(&watcherStop, true);
 
         NSData *respData = [outStr dataUsingEncoding:NSUTF8StringEncoding];
         NSDictionary *resp = respData ? [NSJSONSerialization JSONObjectWithData:respData options:0 error:NULL] : nil;
-        if (!launched || ![resp isKindOfClass:[NSDictionary class]]) {
+        if (![resp isKindOfClass:[NSDictionary class]]) {
             if (error) *error = runErr ?: (outStr.length ? outStr : @"mcp-appstore helper returned invalid JSON");
             return nil;
         }
@@ -398,16 +85,8 @@ static NSDictionary *MCPTryAutoConfirmAppStorePromptOnce(NSString *explicitPassw
             if (error) *error = [resp[@"error"] isKindOfClass:[NSString class]] ? resp[@"error"] : @"mcp-appstore operation failed";
             return nil;
         }
-        NSMutableDictionary *result = [resp[@"result"] mutableCopy];
-        [promptsLock lock];
-        if (confirmedPrompts.count > 0) {
-            result[@"auto_confirmed_prompts"] = [confirmedPrompts copy];
-            result[@"auto_confirmed_count"] = @(confirmedPrompts.count);
-        }
-        [promptsLock unlock];
-        return result;
+        return [resp[@"result"] copy];
     } @finally {
-        atomic_store(&watcherStop, true);
         [[NSFileManager defaultManager] removeItemAtPath:reqFile error:nil];
     }
 }

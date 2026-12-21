@@ -1,44 +1,99 @@
-name: RootHide & Rootless package build
+name: RootHide package build
 
 on:
   push:
     branches: [chore-roothide-toolchain]
   workflow_dispatch:
+    inputs:
+      include_legacy_schemes:
+        description: "Also build legacy Rootful (arm) and Rootless (arm64) packages"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.include_legacy_schemes == true }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
-      THEOS: ${{ github.workspace }}/.ci-theos
       THEOS_PACKAGE_SCHEME: roothide
+      INCLUDE_LEGACY: ${{ github.event_name == 'workflow_dispatch' && inputs.include_legacy_schemes == true }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install RootHide Theos, iOS SDK, and static libzip 1.7.3
+      - name: Configure deterministic toolchain paths and CPU count
+        shell: bash
+        run: |
+          set -euo pipefail
+          THEOS_DIR="$HOME/.ci-cache/theos"
+          LOCAL_BIN="$HOME/.local/bin"
+          FIXTURE_CACHE_DIR="$HOME/.ci-cache/fixtures"
+          JOBS="$(sysctl -n hw.ncpu)"
+          mkdir -p "$HOME/.ci-cache" "$LOCAL_BIN" "$FIXTURE_CACHE_DIR"
+          {
+            echo "THEOS=${THEOS_DIR}"
+            echo "FIXTURE_CACHE_DIR=${FIXTURE_CACHE_DIR}"
+            echo "JOBS=${JOBS}"
+          } >> "$GITHUB_ENV"
+          echo "$LOCAL_BIN" >> "$GITHUB_PATH"
+          echo "Configured THEOS=$THEOS_DIR JOBS=$JOBS INCLUDE_LEGACY=$INCLUDE_LEGACY"
+
+      - name: Cache 1 - Toolchain, RootHide Theos, iPhoneOS16.5 SDK, and static libzip 1.7.3
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ci-cache/theos
+            ~/.local/bin/ldid
+          key: theos-roothide-sdk165-libzip173-ldid215-v1
+
+      - name: Bootstrap RootHide Theos, iOS SDK, and static libzip 1.7.3 (on cache miss)
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CACHE_HIT: ${{ steps.cache-toolchain.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          # Zero-Homebrew toolchain bootstrap: fetch official prebuilt ldid and verify preinstalled xz (Theos uses built-in dm.pl for .deb packaging)
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64" -o "$HOME/.local/bin/ldid"
-          chmod +x "$HOME/.local/bin/ldid"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          T0=$SECONDS
           export PATH="$HOME/.local/bin:$PATH"
+
+          if [[ "$CACHE_HIT" == "true" ]] \
+            && [[ -x "$HOME/.local/bin/ldid" ]] \
+            && [[ -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]] \
+            && [[ -f "$THEOS/lib/libzip.a" ]]; then
+            echo "[CACHE HIT] Reusing cached ldid, RootHide Theos, iPhoneOS16.5 SDK, and static libzip.a"
+            which ldid xz
+            lipo -info "$THEOS/lib/libzip.a"
+            xcodebuild -version
+            exit 0
+          fi
+
+          echo "[CACHE MISS] Bootstrapping zero-Homebrew toolchain (ldid + RootHide Theos + SDK 16.5 + static libzip 1.7.3)"
+          rm -rf "$THEOS" "$HOME/.local/bin/ldid"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64" \
+            -o "$HOME/.local/bin/ldid"
+          chmod +x "$HOME/.local/bin/ldid"
           which ldid xz
-          git clone --recursive https://github.com/roothide/theos.git "$THEOS"
+
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/roothide/theos.git "$THEOS"
           "$THEOS/bin/install-sdk" iPhoneOS16.5
           xcodebuild -version
           xcrun --sdk iphoneos clang --version
 
           # Build static iOS arm64+arm64e libzip 1.7.3 for mcp-appinst and mcp-roothelper
           TMP_ZIP="$(mktemp -d)"
-          curl -fsSL "https://github.com/nih-at/libzip/releases/download/v1.7.3/libzip-1.7.3.tar.gz" -o "$TMP_ZIP/libzip.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/nih-at/libzip/releases/download/v1.7.3/libzip-1.7.3.tar.gz" \
+            -o "$TMP_ZIP/libzip.tar.gz"
           tar -xzf "$TMP_ZIP/libzip.tar.gz" -C "$TMP_ZIP"
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           cmake -S "$TMP_ZIP/libzip-1.7.3" -B "$TMP_ZIP/build" \
@@ -62,19 +117,73 @@ jobs:
             -DENABLE_BZIP2=OFF \
             -DENABLE_LZMA=OFF \
             -DENABLE_ZSTD=OFF
-          cmake --build "$TMP_ZIP/build" --config Release --parallel
+          cmake --build "$TMP_ZIP/build" --config Release --parallel "$JOBS"
           mkdir -p "$THEOS/lib"
           cp "$TMP_ZIP/build/lib/libzip.a" "$THEOS/lib/libzip.a"
           lipo -info "$THEOS/lib/libzip.a"
           rm -rf "$TMP_ZIP"
+          echo "[TIMING] Toolchain bootstrap took $((SECONDS - T0))s"
 
-      - name: Stage SHA256-verified PaddleOCR worker and ONNX models from v1.2.8 release
+      - name: Cache 2 - SHA256-verified PaddleOCR worker and ONNX models
+        id: cache-paddleocr
+        uses: actions/cache@v4
+        with:
+          path: |
+            mcp-ocr-worker/.theos/obj/mcp-ocr-worker
+            mcp-ocr-worker/.theos/obj/mcp-ocr-worker.sha256
+            third_party/paddleocr/models/det.onnx
+            third_party/paddleocr/models/rec.onnx
+          key: paddleocr-v128-${{ hashFiles('third_party/paddleocr/models/sha256.json') }}
+
+      - name: Verify or stage SHA256-verified PaddleOCR worker and ONNX models
         shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache-paddleocr.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          T0=$SECONDS
+
+          if [[ "$CACHE_HIT" == "true" ]]; then
+            if python3 - <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+
+          worker = Path('mcp-ocr-worker/.theos/obj/mcp-ocr-worker')
+          worker_sha_file = Path('mcp-ocr-worker/.theos/obj/mcp-ocr-worker.sha256')
+          models_dir = Path('third_party/paddleocr/models')
+          if not (worker.is_file() and worker_sha_file.is_file()):
+              sys.exit(1)
+          expected_worker = worker_sha_file.read_text(encoding='utf-8').strip()
+          actual_worker = hashlib.sha256(worker.read_bytes()).hexdigest()
+          if not expected_worker or actual_worker != expected_worker:
+              print(f'Cached worker SHA256 mismatch: {actual_worker} != {expected_worker}', file=sys.stderr)
+              sys.exit(1)
+          os.chmod(worker, 0o755)
+
+          expected_hashes = json.loads((models_dir / 'sha256.json').read_text(encoding='utf-8'))
+          for model_name in ('det.onnx', 'rec.onnx'):
+              p = models_dir / model_name
+              if not p.is_file():
+                  sys.exit(1)
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              if digest != expected_hashes[model_name]:
+                  print(f'Cached {model_name} SHA256 mismatch: {digest}', file=sys.stderr)
+                  sys.exit(1)
+          print('Verified cached mcp-ocr-worker, det.onnx, and rec.onnx by SHA256')
+          PY
+            then
+              echo "[CACHE HIT] PaddleOCR assets verified in $((SECONDS - T0))s"
+              exit 0
+            fi
+            echo "[CACHE FALLBACK] Cached PaddleOCR assets failed verification; re-downloading"
+          fi
+
+          echo "[CACHE MISS] Downloading pinned v1.2.8 release deb for PaddleOCR assets"
           TMP_DEB_DIR="$(mktemp -d)"
           V128_DEB="$TMP_DEB_DIR/com.witchan.ios-mcp_1.2.8_iphoneos-arm64e.deb"
-          curl -fsSL "https://github.com/witchan/ios-mcp/releases/download/v1.2.8/com.witchan.ios-mcp_1.2.8_iphoneos-arm64e.deb" -o "$V128_DEB"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/witchan/ios-mcp/releases/download/v1.2.8/com.witchan.ios-mcp_1.2.8_iphoneos-arm64e.deb" \
+            -o "$V128_DEB"
           ACTUAL_SHA="$(shasum -a 256 "$V128_DEB" | awk '{print $1}')"
           EXPECTED_SHA="9cce934fe76ab421cb29f14c09be2b44251fda4cbc87c2e3559be9df8a580f33"
           if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
@@ -92,13 +201,17 @@ jobs:
           with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
               files = {m.name.removeprefix('./'): tf.extractfile(m).read() for m in tf if m.isfile()}
 
+          worker_blob = files['usr/libexec/ios-mcp/mcp-ocr-worker']
           worker_out = Path('mcp-ocr-worker/.theos/obj/mcp-ocr-worker')
           worker_out.parent.mkdir(parents=True, exist_ok=True)
-          worker_out.write_bytes(files['usr/libexec/ios-mcp/mcp-ocr-worker'])
+          worker_out.write_bytes(worker_blob)
           os.chmod(worker_out, 0o755)
+          Path('mcp-ocr-worker/.theos/obj/mcp-ocr-worker.sha256').write_text(
+              hashlib.sha256(worker_blob).hexdigest() + '\n', encoding='utf-8'
+          )
 
           models_dir = Path('third_party/paddleocr/models')
-          expected_hashes = json.loads((models_dir / 'sha256.json').read_text())
+          expected_hashes = json.loads((models_dir / 'sha256.json').read_text(encoding='utf-8'))
           for model_name in ('det.onnx', 'rec.onnx'):
               blob = files[f'usr/share/ios-mcp/paddleocr/{model_name}']
               digest = hashlib.sha256(blob).hexdigest()
@@ -107,75 +220,168 @@ jobs:
           print('Staged SHA256-verified mcp-ocr-worker, det.onnx, and rec.onnx')
           PY
           rm -rf "$TMP_DEB_DIR"
+          echo "[TIMING] PaddleOCR staging took $((SECONDS - T0))s"
 
-      - name: Build all helpers, companion payload dylibs, tweak, preferences, and Rootful (arm) + Rootless (arm64) + RootHide (arm64e) .deb packages
+      - name: Cache 3 - MCPTestTarget.ipa fixture app
+        id: cache-fixture
+        uses: actions/cache@v4
+        with:
+          path: ~/.ci-cache/fixtures/MCPTestTarget.ipa
+          key: mcptesttarget-ipa-${{ hashFiles('tests/test_target_app/**') }}
+
+      - name: Build payloads, helpers, tweak, prefs, and .deb package(s) in parallel
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/generate_tool_docs.py
-          make clean
+          T_STEP=$SECONDS
+          LOG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$LOG_DIR"' EXIT
 
-          for payload in payloads/sslkillswitch payloads/netcapture payloads/fridastealth payloads/mcpengine; do
-            echo "==> Building standalone Apple-SDK payload: $payload"
-            env -u THEOS_PACKAGE_SCHEME make -C "$payload" clean
-            env -u THEOS_PACKAGE_SCHEME make -C "$payload" FINALPACKAGE=1 DEBUG=0 STRIP=1
-          done
+          # Run doc/dispatch parity gate (compatible with root or future src/server/ layout)
+          if [[ -f MCPServer.m || -f src/server/MCPServer.m ]]; then
+            python3 scripts/generate_tool_docs.py
+          fi
 
+          # Normalize control + DEBIAN maintainer scripts to LF and executable mode
           python3 -c "from pathlib import Path; [p.write_bytes(p.read_bytes().replace(b'\r\n', b'\n')) for p in [Path('control'), *Path('layout/DEBIAN').iterdir()] if p.is_file()]"
           chmod 0755 layout/DEBIAN/postinst layout/DEBIAN/prerm layout/DEBIAN/postrm
 
           PKG_VER="$(awk -F': ' '/^Version:/{print $2}' control | tr -d '\r\n ')"
+          test -n "$PKG_VER"
           echo "PKG_VER=${PKG_VER}" >> "$GITHUB_ENV"
-          # 0. Build Rootful (iphoneos-arm) .deb
-          for sub in AppSync AppSync/appinst mcp-roothelper mcp-ldid mcp-memory mcp-keychain mcp-appmod mcp-appstore mcp-helperd mcp-root mcp-logreader; do
-            echo "==> Building subproject (rootful): $sub"
-            env -u THEOS_PACKAGE_SCHEME make -C "$sub" clean
-            env -u THEOS_PACKAGE_SCHEME make -C "$sub" FINALPACKAGE=1 DEBUG=0 STRIP=1
-          done
-          env -u THEOS_PACKAGE_SCHEME make clean
-          env -u THEOS_PACKAGE_SCHEME make FINALPACKAGE=1 DEBUG=0 STRIP=1 package
-          BUILT_ROOTFUL_DEB="$(find packages -maxdepth 1 -type f -name "com.witchan.ios-mcp_${PKG_VER}*_iphoneos-arm.deb" | sort | tail -n 1)"
-          test -n "$BUILT_ROOTFUL_DEB"
-          TARGET_ROOTFUL_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm.deb"
-          if [[ "$BUILT_ROOTFUL_DEB" != "$TARGET_ROOTFUL_DEB" ]]; then
-            cp "$BUILT_ROOTFUL_DEB" "$TARGET_ROOTFUL_DEB"
-          fi
 
-          # 1. Build Rootless (iphoneos-arm64) .deb
-          for sub in AppSync AppSync/appinst mcp-roothelper mcp-ldid mcp-memory mcp-keychain mcp-appmod mcp-appstore mcp-helperd mcp-root mcp-logreader; do
-            echo "==> Building subproject (rootless): $sub"
-            make -C "$sub" THEOS_PACKAGE_SCHEME=rootless clean
-            make -C "$sub" THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 DEBUG=0 STRIP=1
-          done
-          make clean
-          make FINALPACKAGE=1 DEBUG=0 STRIP=1 THEOS_PACKAGE_SCHEME=rootless package
-          BUILT_ROOTLESS_DEB="$(find packages -maxdepth 1 -type f -name "com.witchan.ios-mcp_${PKG_VER}*_iphoneos-arm64.deb" | sort | tail -n 1)"
-          test -n "$BUILT_ROOTLESS_DEB"
-          TARGET_ROOTLESS_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm64.deb"
-          if [[ "$BUILT_ROOTLESS_DEB" != "$TARGET_ROOTLESS_DEB" ]]; then
-            cp "$BUILT_ROOTLESS_DEB" "$TARGET_ROOTLESS_DEB"
-          fi
+          # Bash 3.2-safe parallel batch runner (macos-15-intel ships bash 3.2; no wait -n / declare -A)
+          run_parallel_batch() {
+            local batch_label="$1"
+            shift
+            local t0=$SECONDS
+            local pids=()
+            local labels=()
+            local logs=()
+            local spec dir mode j_count safe_name log_file pid
 
-          # 2. Build RootHide (iphoneos-arm64e) .deb
-          for sub in AppSync AppSync/appinst mcp-roothelper mcp-ldid mcp-memory mcp-keychain mcp-appmod mcp-appstore mcp-helperd mcp-root mcp-logreader; do
-            echo "==> Building subproject (roothide): $sub"
-            make -C "$sub" THEOS_PACKAGE_SCHEME=roothide clean
-            make -C "$sub" THEOS_PACKAGE_SCHEME=roothide FINALPACKAGE=1 DEBUG=0 STRIP=1
-          done
-          make clean
-          make FINALPACKAGE=1 DEBUG=0 STRIP=1 THEOS_PACKAGE_SCHEME=roothide package
+            echo "==> Parallel batch: $batch_label"
+            for spec in "$@"; do
+              IFS='|' read -r dir mode j_count <<< "$spec"
+              safe_name="$(printf '%s_%s' "$batch_label" "$dir" | tr '/ :' '___')"
+              log_file="$LOG_DIR/${safe_name}.log"
+              labels+=("$dir")
+              logs+=("$log_file")
+              (
+                set -euo pipefail
+                local bt=$SECONDS
+                if [[ "$mode" == "payload" || "$mode" == "rootful" ]]; then
+                  env -u THEOS_PACKAGE_SCHEME make -C "$dir" -j"$j_count" FINALPACKAGE=1 DEBUG=0 STRIP=1
+                else
+                  make -C "$dir" -j"$j_count" THEOS_PACKAGE_SCHEME="$mode" FINALPACKAGE=1 DEBUG=0 STRIP=1
+                fi
+                echo "[OK] $dir ($mode, -j$j_count) in $((SECONDS - bt))s"
+              ) > "$log_file" 2>&1 &
+              pid=$!
+              pids+=("$pid")
+            done
+
+            local failed=0
+            local i rc
+            for i in "${!pids[@]}"; do
+              rc=0
+              wait "${pids[$i]}" || rc=$?
+              if [[ "$rc" -ne 0 ]]; then
+                echo "::error::Build failed for ${labels[$i]} (exit $rc)"
+                cat "${logs[$i]}"
+                failed=1
+              else
+                tail -n 1 "${logs[$i]}"
+              fi
+            done
+            if [[ "$failed" -ne 0 ]]; then
+              exit 1
+            fi
+            echo "[TIMING] Batch $batch_label completed in $((SECONDS - t0))s"
+          }
+
+          SUB_J=$(( JOBS > 2 ? 2 : 1 ))
+
+          # Wave A: Build all 4 standalone pure-Apple-SDK companion payloads concurrently (once per run)
+          run_parallel_batch "payloads" \
+            "payloads/mcpengine|payload|${JOBS}" \
+            "payloads/sslkillswitch|payload|${SUB_J}" \
+            "payloads/netcapture|payload|${SUB_J}" \
+            "payloads/fridastealth|payload|${SUB_J}"
+
+          BUILT_DEBS=()
+          FIRST_SCHEME=1
+
+          build_scheme() {
+            local scheme="$1"
+            local deb_arch="$2"
+            local t0=$SECONDS
+            echo "==> Building scheme: $scheme ($deb_arch)"
+
+            # Only clean between schemes (fresh checkout has no .theos/obj yet; never touch mcp-ocr-worker)
+            if [[ "$FIRST_SCHEME" -eq 0 ]]; then
+              for sub in AppSync AppSync/appinst mcp-roothelper mcp-ldid mcp-memory mcp-keychain mcp-appmod mcp-appstore mcp-helperd mcp-root mcp-logreader; do
+                if [[ "$scheme" == "rootful" ]]; then
+                  env -u THEOS_PACKAGE_SCHEME make -C "$sub" clean >/dev/null
+                else
+                  make -C "$sub" THEOS_PACKAGE_SCHEME="$scheme" clean >/dev/null
+                fi
+              done
+              if [[ "$scheme" == "rootful" ]]; then
+                env -u THEOS_PACKAGE_SCHEME make clean >/dev/null
+              else
+                make THEOS_PACKAGE_SCHEME="$scheme" clean >/dev/null
+              fi
+            fi
+            FIRST_SCHEME=0
+
+            # Wave B: 3 parallel batches. Keep AppSync (aggregate.mk) and AppSync/appinst (tool.mk) in separate batches.
+            run_parallel_batch "${scheme}-b1" \
+              "AppSync|${scheme}|${JOBS}" \
+              "mcp-ldid|${scheme}|${SUB_J}" \
+              "mcp-roothelper|${scheme}|${SUB_J}" \
+              "mcp-memory|${scheme}|${SUB_J}"
+            run_parallel_batch "${scheme}-b2" \
+              "AppSync/appinst|${scheme}|${SUB_J}" \
+              "mcp-keychain|${scheme}|${SUB_J}" \
+              "mcp-appmod|${scheme}|${SUB_J}" \
+              "mcp-appstore|${scheme}|${SUB_J}"
+            run_parallel_batch "${scheme}-b3" \
+              "mcp-helperd|${scheme}|${SUB_J}" \
+              "mcp-root|${scheme}|${SUB_J}" \
+              "mcp-logreader|${scheme}|${SUB_J}"
+
+            # Wave C: Parallel compile (`all -j$JOBS`), then serialized `package -j1` to avoid Theos stage/after-stage races
+            if [[ "$scheme" == "rootful" ]]; then
+              env -u THEOS_PACKAGE_SCHEME make -j"$JOBS" FINALPACKAGE=1 DEBUG=0 STRIP=1 all
+              env -u THEOS_PACKAGE_SCHEME make -j1 FINALPACKAGE=1 DEBUG=0 STRIP=1 package
+            else
+              make -j"$JOBS" FINALPACKAGE=1 DEBUG=0 STRIP=1 THEOS_PACKAGE_SCHEME="$scheme" all
+              make -j1 FINALPACKAGE=1 DEBUG=0 STRIP=1 THEOS_PACKAGE_SCHEME="$scheme" package
+            fi
+
+            local built_deb target_deb
+            built_deb="$(find packages -maxdepth 1 -type f -name "com.witchan.ios-mcp_${PKG_VER}*_${deb_arch}.deb" | sort | tail -n 1)"
+            test -n "$built_deb"
+            target_deb="packages/com.witchan.ios-mcp_${PKG_VER}_${deb_arch}.deb"
+            if [[ "$built_deb" != "$target_deb" ]]; then
+              cp "$built_deb" "$target_deb"
+            fi
+            BUILT_DEBS+=("$target_deb")
+            echo "[TIMING] Scheme $scheme ($deb_arch) took $((SECONDS - t0))s"
+          }
+
+          if [[ "$INCLUDE_LEGACY" == "true" ]]; then
+            build_scheme "rootful" "iphoneos-arm"
+            build_scheme "rootless" "iphoneos-arm64"
+          fi
+          build_scheme "roothide" "iphoneos-arm64e"
 
           ls -la packages/
-          BUILT_DEB="$(find packages -maxdepth 1 -type f -name "com.witchan.ios-mcp_${PKG_VER}*_iphoneos-arm64e.deb" | sort | tail -n 1)"
-          test -n "$BUILT_DEB"
-          TARGET_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm64e.deb"
-          if [[ "$BUILT_DEB" != "$TARGET_DEB" ]]; then
-            cp "$BUILT_DEB" "$TARGET_DEB"
-          fi
 
-          # Normalize numeric tar uid/gid to 0:0 (root:wheel), postinst 0755, and mcp-root setuid 04755
-          for DEB_FILE in "$TARGET_ROOTFUL_DEB" "$TARGET_ROOTLESS_DEB" "$TARGET_DEB"; do
-          python3 - "$DEB_FILE" <<'PY'
+          # Normalize numeric tar uid/gid to 0:0 (root:wheel), maintainer scripts 0755, and mcp-root setuid 04755
+          for DEB_FILE in "${BUILT_DEBS[@]}"; do
+            python3 - "$DEB_FILE" <<'PY'
           import gzip, io, lzma, sys, tarfile
           from pathlib import Path
 
@@ -243,27 +449,42 @@ jobs:
           print('Normalized', deb_path, 'to 0:0 root:wheel ownership and 04755 mcp-root')
           PY
           done
+          echo "[TIMING] Total build+normalize step took $((SECONDS - T_STEP))s"
 
-      - name: Audit Rootful, Rootless & RootHide .deb contents, PaddleOCR package test, Mach-O slices, links, and entitlements
+      - name: Audit built .deb package(s), PaddleOCR contract, Mach-O slices, links, and entitlements
         shell: bash
         run: |
           set -euo pipefail
+          T0=$SECONDS
           mkdir -p ci-output
-          ROOTFUL_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm.deb"
-          ROOTLESS_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm64.deb"
           DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm64e.deb"
-          cp "$ROOTFUL_DEB" "$ROOTLESS_DEB" "$DEB" ci-output/
-          python3 tests/paddle_package_test.py --version "${PKG_VER}" --arch arm --arch arm64 --arch arm64e --out ci-output/paddle-package-audit.json
+
+          if [[ "$INCLUDE_LEGACY" == "true" ]]; then
+            ROOTFUL_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm.deb"
+            ROOTLESS_DEB="packages/com.witchan.ios-mcp_${PKG_VER}_iphoneos-arm64.deb"
+            cp "$ROOTFUL_DEB" "$ROOTLESS_DEB" "$DEB" ci-output/
+            python3 tests/paddle_package_test.py \
+              --version "${PKG_VER}" \
+              --arch arm --arch arm64 --arch arm64e \
+              --out ci-output/paddle-package-audit.json
+          else
+            cp "$DEB" ci-output/
+            python3 tests/paddle_package_test.py \
+              --version "${PKG_VER}" \
+              --arch arm64e \
+              --out ci-output/paddle-package-audit.json
+          fi
 
           python3 - "$DEB" ci-output/macho-package-audit.json <<'PY'
-          import io, json, os, subprocess, sys, tarfile, tempfile
+          import io, json, subprocess, sys, tarfile, tempfile
           from pathlib import Path
 
           deb = Path(sys.argv[1])
           audit_out = Path(sys.argv[2])
 
-          ctrl_member = next(m.strip() for m in subprocess.check_output(['ar', 't', str(deb)], text=True).splitlines() if m.strip().startswith('control.tar'))
-          data_member = next(m.strip() for m in subprocess.check_output(['ar', 't', str(deb)], text=True).splitlines() if m.strip().startswith('data.tar'))
+          ar_members = subprocess.check_output(['ar', 't', str(deb)], text=True).splitlines()
+          ctrl_member = next(m.strip() for m in ar_members if m.strip().startswith('control.tar'))
+          data_member = next(m.strip() for m in ar_members if m.strip().startswith('data.tar'))
 
           ctrl_raw = subprocess.check_output(['ar', 'p', str(deb), ctrl_member])
           with tarfile.open(fileobj=io.BytesIO(ctrl_raw)) as ctf:
@@ -311,7 +532,7 @@ jobs:
                   archs = subprocess.check_output(['lipo', '-archs', str(out_f)], text=True).strip()
                   links = subprocess.check_output(['otool', '-L', str(out_f)], text=True).strip()
                   ents = subprocess.run(['ldid', '-e', str(out_f)], capture_output=True, text=True).stdout.strip()
-                  if rel.startswith('usr/lib/ios-mcp/libmcp_'):
+                  if rel.startswith('usr/lib/ios-mcp/libmcp'):
                       assert archs == 'arm64 arm64e' or archs == 'arm64e arm64', f'Payload {rel} must have arm64+arm64e slices, got {archs}'
                       lower_links = links.lower()
                       for forbidden in ('roothide', 'substrate', 'ellekit', 'jbroot'):
@@ -327,40 +548,57 @@ jobs:
 
           audit_out.write_text(json.dumps(report, indent=2))
           PY
+          echo "[TIMING] Audit step took $((SECONDS - T0))s"
 
-      - name: Build MCPTestTarget.ipa fixture app
+      - name: Stage or build MCPTestTarget.ipa fixture app and write SHA256SUMS
         shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cache-fixture.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          APP_STAGE="$(mktemp -d)"
-          APP_DIR="$APP_STAGE/Payload/MCPTestTarget.app"
-          mkdir -p "$APP_DIR"
-          cp tests/test_target_app/Info.plist "$APP_DIR/Info.plist"
+          T0=$SECONDS
+          CACHED_IPA="$FIXTURE_CACHE_DIR/MCPTestTarget.ipa"
 
-          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          xcrun --sdk iphoneos clang \
-            -arch arm64 -arch arm64e \
-            -fobjc-arc \
-            -miphoneos-version-min=15.0 \
-            -isysroot "$IOS_SDK" \
-            -Wl,-headerpad_max_install_names -Wl,-no_data_const \
-            -framework UIKit -framework Foundation -framework Security \
-            -framework LocalAuthentication -framework WebKit -framework CoreLocation -framework CoreMotion \
-            -lsqlite3 \
-            tests/test_target_app/main.m \
-            -o "$APP_DIR/MCPTestTarget"
+          if [[ "$CACHE_HIT" == "true" ]] \
+            && [[ -s "$CACHED_IPA" ]] \
+            && unzip -tqq "$CACHED_IPA"; then
+            echo "[CACHE HIT] Reusing cached MCPTestTarget.ipa"
+          else
+            echo "[CACHE MISS] Compiling and signing MCPTestTarget.ipa fixture app"
+            APP_STAGE="$(mktemp -d)"
+            APP_DIR="$APP_STAGE/Payload/MCPTestTarget.app"
+            mkdir -p "$APP_DIR"
+            cp tests/test_target_app/Info.plist "$APP_DIR/Info.plist"
 
-          chmod 0755 "$APP_DIR/MCPTestTarget"
-          ldid -Icom.iosmcp.testtarget -Stests/test_target_app/entitlements.plist "$APP_DIR/MCPTestTarget"
-          lipo -info "$APP_DIR/MCPTestTarget"
-          otool -L "$APP_DIR/MCPTestTarget"
-          ldid -e "$APP_DIR/MCPTestTarget"
+            IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+            xcrun --sdk iphoneos clang \
+              -arch arm64 -arch arm64e \
+              -fobjc-arc \
+              -miphoneos-version-min=15.0 \
+              -isysroot "$IOS_SDK" \
+              -Wl,-headerpad_max_install_names -Wl,-no_data_const \
+              -framework UIKit -framework Foundation -framework Security \
+              -framework LocalAuthentication -framework WebKit -framework CoreLocation -framework CoreMotion \
+              -lsqlite3 \
+              tests/test_target_app/main.m \
+              -o "$APP_DIR/MCPTestTarget"
 
-          (cd "$APP_STAGE" && zip -qry "$GITHUB_WORKSPACE/ci-output/MCPTestTarget.ipa" Payload)
-          rm -rf "$APP_STAGE"
+            chmod 0755 "$APP_DIR/MCPTestTarget"
+            ldid -Icom.iosmcp.testtarget -Stests/test_target_app/entitlements.plist "$APP_DIR/MCPTestTarget"
+            lipo -info "$APP_DIR/MCPTestTarget"
+            otool -L "$APP_DIR/MCPTestTarget"
+            ldid -e "$APP_DIR/MCPTestTarget"
 
+            mkdir -p "$FIXTURE_CACHE_DIR"
+            rm -f "$CACHED_IPA"
+            (cd "$APP_STAGE" && zip -qry "$CACHED_IPA" Payload)
+            rm -rf "$APP_STAGE"
+          fi
+
+          cp "$CACHED_IPA" "$GITHUB_WORKSPACE/ci-output/MCPTestTarget.ipa"
           (cd ci-output && shasum -a 256 *.deb *.ipa *.json > SHA256SUMS)
           cat ci-output/SHA256SUMS
+          echo "[TIMING] Fixture + SHA256SUMS step took $((SECONDS - T0))s"
 
       - uses: actions/upload-artifact@v4
         with:

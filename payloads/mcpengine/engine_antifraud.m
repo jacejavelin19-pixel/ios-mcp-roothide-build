@@ -1891,7 +1891,7 @@ static NSURLSession *(*orig_af_sessionWithConfigDelegate)(id, SEL, NSURLSessionC
 static NSURLSession *(*orig_af_sharedSession)(id, SEL) = NULL;
 
 static NSURLSessionConfiguration *swizzled_af_defaultSessionConfig(id self, SEL _cmd) {
-    NSURLSessionConfiguration *cfg = orig_af_defaultSessionConfig ? orig_af_defaultSessionConfig(self, _cmd) : nil;
+    NSURLSessionConfiguration *cfg = (self && orig_af_defaultSessionConfig) ? orig_af_defaultSessionConfig(self, _cmd) : nil;
     if (cfg && s_af_egress_depth == 0 && atomic_load(&g_af_egress_mode) != 0) {
         s_af_egress_depth++;
         MEAFApplySessionConfigEgressPin(cfg);
@@ -1901,7 +1901,7 @@ static NSURLSessionConfiguration *swizzled_af_defaultSessionConfig(id self, SEL 
 }
 
 static NSURLSessionConfiguration *swizzled_af_ephemeralSessionConfig(id self, SEL _cmd) {
-    NSURLSessionConfiguration *cfg = orig_af_ephemeralSessionConfig ? orig_af_ephemeralSessionConfig(self, _cmd) : nil;
+    NSURLSessionConfiguration *cfg = (self && orig_af_ephemeralSessionConfig) ? orig_af_ephemeralSessionConfig(self, _cmd) : nil;
     if (cfg && s_af_egress_depth == 0 && atomic_load(&g_af_egress_mode) != 0) {
         s_af_egress_depth++;
         MEAFApplySessionConfigEgressPin(cfg);
@@ -1911,7 +1911,7 @@ static NSURLSessionConfiguration *swizzled_af_ephemeralSessionConfig(id self, SE
 }
 
 static NSURLSessionConfiguration *swizzled_af_bgSessionConfig(id self, SEL _cmd, NSString *identifier) {
-    NSURLSessionConfiguration *cfg = orig_af_bgSessionConfig ? orig_af_bgSessionConfig(self, _cmd, identifier) : nil;
+    NSURLSessionConfiguration *cfg = (self && orig_af_bgSessionConfig) ? orig_af_bgSessionConfig(self, _cmd, identifier) : nil;
     if (cfg && s_af_egress_depth == 0 && atomic_load(&g_af_egress_mode) != 0) {
         s_af_egress_depth++;
         MEAFApplySessionConfigEgressPin(cfg);
@@ -1928,7 +1928,7 @@ static NSURLSession *swizzled_af_sessionWithConfig(id self, SEL _cmd, NSURLSessi
         MEAFApplySessionConfigEgressPin(useCfg);
         s_af_egress_depth--;
     }
-    NSURLSession *sess = orig_af_sessionWithConfig ? orig_af_sessionWithConfig(self, _cmd, useCfg) : nil;
+    NSURLSession *sess = (self && orig_af_sessionWithConfig) ? orig_af_sessionWithConfig(self, _cmd, useCfg) : nil;
     if (sess && g_af_lock && g_af_tracked_sessions) {
         @synchronized(g_af_lock) { [g_af_tracked_sessions addObject:sess]; }
     }
@@ -1943,7 +1943,7 @@ static NSURLSession *swizzled_af_sessionWithConfigDelegate(id self, SEL _cmd, NS
         MEAFApplySessionConfigEgressPin(useCfg);
         s_af_egress_depth--;
     }
-    NSURLSession *sess = orig_af_sessionWithConfigDelegate ? orig_af_sessionWithConfigDelegate(self, _cmd, useCfg, del, q) : nil;
+    NSURLSession *sess = (self && orig_af_sessionWithConfigDelegate) ? orig_af_sessionWithConfigDelegate(self, _cmd, useCfg, del, q) : nil;
     if (sess && g_af_lock && g_af_tracked_sessions) {
         @synchronized(g_af_lock) { [g_af_tracked_sessions addObject:sess]; }
     }
@@ -1970,7 +1970,7 @@ static NSURLSession *swizzled_af_sharedSession(id self, SEL _cmd) {
             if (g_af_pinned_shared_session) return g_af_pinned_shared_session;
         }
     }
-    return orig_af_sharedSession ? orig_af_sharedSession(self, _cmd) : nil;
+    return (self && orig_af_sharedSession) ? orig_af_sharedSession(self, _cmd) : nil;
 }
 
 static void MEAFInstallSessionEgressSwizzlesOnce(void) {
@@ -2233,7 +2233,7 @@ static NSUUID *swizzled_af_idfv(id self, SEL _cmd) {
             if (u) return u;
         }
     }
-    return orig_af_idfv ? orig_af_idfv(self, _cmd) : [NSUUID UUID];
+    return (self && orig_af_idfv) ? orig_af_idfv(self, _cmd) : [NSUUID UUID];
 }
 
 static NSUUID *swizzled_af_idfa(id self, SEL _cmd) {
@@ -2245,14 +2245,14 @@ static NSUUID *swizzled_af_idfa(id self, SEL _cmd) {
             if (u) return u;
         }
     }
-    return orig_af_idfa ? orig_af_idfa(self, _cmd) : [NSUUID UUID];
+    return (self && orig_af_idfa) ? orig_af_idfa(self, _cmd) : [NSUUID UUID];
 }
 
 static UIDeviceBatteryState swizzled_af_batteryState(id self, SEL _cmd) {
     if (atomic_load(&g_af_env_sync_active) || atomic_load(&g_af_spoof_active)) {
         return UIDeviceBatteryStateUnplugged;
     }
-    return orig_af_batteryState ? orig_af_batteryState(self, _cmd) : UIDeviceBatteryStateUnplugged;
+    return (self && orig_af_batteryState) ? orig_af_batteryState(self, _cmd) : UIDeviceBatteryStateUnplugged;
 }
 
 static float swizzled_af_batteryLevel(id self, SEL _cmd) {
@@ -2267,7 +2267,7 @@ static float swizzled_af_batteryLevel(id self, SEL _cmd) {
         if (drifted > 0.96f) drifted = 0.96f;
         return drifted;
     }
-    return orig_af_batteryLevel ? orig_af_batteryLevel(self, _cmd) : 0.78f;
+    return (self && orig_af_batteryLevel) ? orig_af_batteryLevel(self, _cmd) : 0.78f;
 }
 
 static NSTimeZone *swizzled_af_localTimeZone(id self, SEL _cmd) {
@@ -2279,7 +2279,7 @@ static NSTimeZone *swizzled_af_localTimeZone(id self, SEL _cmd) {
             if (tz) return tz;
         }
     }
-    return orig_af_localTimeZone ? orig_af_localTimeZone(self, _cmd) : [NSTimeZone defaultTimeZone];
+    return (self && orig_af_localTimeZone) ? orig_af_localTimeZone(self, _cmd) : [NSTimeZone defaultTimeZone];
 }
 
 static NSTimeZone *swizzled_af_systemTimeZone(id self, SEL _cmd) {
@@ -2291,7 +2291,7 @@ static NSTimeZone *swizzled_af_systemTimeZone(id self, SEL _cmd) {
             if (tz) return tz;
         }
     }
-    return orig_af_systemTimeZone ? orig_af_systemTimeZone(self, _cmd) : [NSTimeZone defaultTimeZone];
+    return (self && orig_af_systemTimeZone) ? orig_af_systemTimeZone(self, _cmd) : [NSTimeZone defaultTimeZone];
 }
 
 static NSLocale *swizzled_af_currentLocale(id self, SEL _cmd) {
@@ -2303,7 +2303,7 @@ static NSLocale *swizzled_af_currentLocale(id self, SEL _cmd) {
             if (loc) return loc;
         }
     }
-    return orig_af_currentLocale ? orig_af_currentLocale(self, _cmd) : [NSLocale autoupdatingCurrentLocale];
+    return (self && orig_af_currentLocale) ? orig_af_currentLocale(self, _cmd) : [NSLocale autoupdatingCurrentLocale];
 }
 
 static NSArray<NSString *> *swizzled_af_preferredLanguages(id self, SEL _cmd) {
@@ -2314,7 +2314,7 @@ static NSArray<NSString *> *swizzled_af_preferredLanguages(id self, SEL _cmd) {
             return @[lang];
         }
     }
-    return orig_af_preferredLanguages ? orig_af_preferredLanguages(self, _cmd) : @[@"en-US"];
+    return (self && orig_af_preferredLanguages) ? orig_af_preferredLanguages(self, _cmd) : @[@"en-US"];
 }
 
 static NSString *swizzled_af_carrierName(id self, SEL _cmd) {
@@ -2323,7 +2323,7 @@ static NSString *swizzled_af_carrierName(id self, SEL _cmd) {
         @synchronized(g_af_lock) { v = g_af_persona[@"carrier_name"]; }
         if ([v isKindOfClass:[NSString class]] && v.length > 0) return v;
     }
-    return orig_af_carrierName ? orig_af_carrierName(self, _cmd) : @"T-Mobile";
+    return (self && orig_af_carrierName) ? orig_af_carrierName(self, _cmd) : @"T-Mobile";
 }
 
 static NSString *swizzled_af_mcc(id self, SEL _cmd) {
@@ -2332,7 +2332,7 @@ static NSString *swizzled_af_mcc(id self, SEL _cmd) {
         @synchronized(g_af_lock) { v = g_af_persona[@"mcc"]; }
         if ([v isKindOfClass:[NSString class]] && v.length > 0) return v;
     }
-    return orig_af_mcc ? orig_af_mcc(self, _cmd) : @"310";
+    return (self && orig_af_mcc) ? orig_af_mcc(self, _cmd) : @"310";
 }
 
 static NSString *swizzled_af_mnc(id self, SEL _cmd) {
@@ -2341,7 +2341,7 @@ static NSString *swizzled_af_mnc(id self, SEL _cmd) {
         @synchronized(g_af_lock) { v = g_af_persona[@"mnc"]; }
         if ([v isKindOfClass:[NSString class]] && v.length > 0) return v;
     }
-    return orig_af_mnc ? orig_af_mnc(self, _cmd) : @"260";
+    return (self && orig_af_mnc) ? orig_af_mnc(self, _cmd) : @"260";
 }
 
 static NSString *swizzled_af_isoCountry(id self, SEL _cmd) {
@@ -2350,7 +2350,7 @@ static NSString *swizzled_af_isoCountry(id self, SEL _cmd) {
         @synchronized(g_af_lock) { v = [g_af_persona[@"country"] lowercaseString]; }
         if ([v isKindOfClass:[NSString class]] && v.length > 0) return v;
     }
-    return orig_af_isoCountry ? orig_af_isoCountry(self, _cmd) : @"us";
+    return (self && orig_af_isoCountry) ? orig_af_isoCountry(self, _cmd) : @"us";
 }
 
 static BOOL swizzled_af_canOpenURL(id self, SEL _cmd, NSURL *url) {
@@ -2368,11 +2368,11 @@ static BOOL swizzled_af_canOpenURL(id self, SEL _cmd, NSURL *url) {
             if ([blocked containsObject:scheme]) return NO;
         }
     }
-    return orig_af_canOpenURL ? orig_af_canOpenURL(self, _cmd, url) : NO;
+    return (self && orig_af_canOpenURL) ? orig_af_canOpenURL(self, _cmd, url) : NO;
 }
 
 static NSArray<NSString *> *swizzled_af_callStackSymbols(id self, SEL _cmd) {
-    NSArray<NSString *> *orig = orig_af_callStackSymbols ? orig_af_callStackSymbols(self, _cmd) : @[];
+    NSArray<NSString *> *orig = (self && orig_af_callStackSymbols) ? orig_af_callStackSymbols(self, _cmd) : @[];
     if (!atomic_load(&g_af_thread_cloak_active) || MEDepth > 0) return orig;
     NSMutableArray<NSString *> *clean = [NSMutableArray arrayWithCapacity:orig.count];
     for (NSString *frame in orig) {
@@ -2383,7 +2383,7 @@ static NSArray<NSString *> *swizzled_af_callStackSymbols(id self, SEL _cmd) {
 }
 
 static NSArray<NSNumber *> *swizzled_af_callStackReturnAddresses(id self, SEL _cmd) {
-    NSArray<NSNumber *> *orig = orig_af_callStackReturnAddresses ? orig_af_callStackReturnAddresses(self, _cmd) : @[];
+    NSArray<NSNumber *> *orig = (self && orig_af_callStackReturnAddresses) ? orig_af_callStackReturnAddresses(self, _cmd) : @[];
     if (!atomic_load(&g_af_thread_cloak_active) || MEDepth > 0) return orig;
     NSMutableArray<NSNumber *> *clean = [NSMutableArray arrayWithCapacity:orig.count];
     for (NSNumber *num in orig) {
@@ -2403,7 +2403,7 @@ static void swizzled_af_sendEvent(id self, SEL _cmd, UIEvent *event) {
     if (atomic_load(&g_af_ghost_active) && event.type == UIEventTypeTouches) {
         g_af_last_touch_time = CFAbsoluteTimeGetCurrent();
     }
-    if (orig_af_sendEvent) orig_af_sendEvent(self, _cmd, event);
+    if (self && orig_af_sendEvent) orig_af_sendEvent(self, _cmd, event);
 }
 
 static id MEAFSanitizeRiskObject(id obj, BOOL *outModified) {
@@ -2467,7 +2467,7 @@ static NSData *swizzled_af_jsonDataWithObject(id self, SEL _cmd, id obj, NSJSONW
             MEDepth--;
         }
     }
-    return orig_af_jsonDataWithObject ? orig_af_jsonDataWithObject(self, _cmd, obj, opt, error) : nil;
+    return (self && orig_af_jsonDataWithObject) ? orig_af_jsonDataWithObject(self, _cmd, obj, opt, error) : nil;
 }
 
 #pragma mark - Installation of ObjC & GOT Hooks

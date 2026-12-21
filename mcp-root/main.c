@@ -52,6 +52,7 @@ static void print_usage(const char *program) {
     fprintf(stderr, "  /usr/libexec/ios-mcp/mcp-keychain [args...]\n");
     fprintf(stderr, "  /usr/libexec/ios-mcp/mcp-appmod [args...]\n");
     fprintf(stderr, "  /usr/libexec/ios-mcp/mcp-appstore [args...]\n");
+    fprintf(stderr, "  /usr/bin/jbctl reboot_userspace|trustcache add <abs_path>|info\n");
 }
 
 static int is_executable_file(const char *path) {
@@ -350,6 +351,17 @@ static int is_allowed_dpkg_option(const char *arg) {
     return 0;
 }
 
+static int validate_appmod_arguments(int argc, char *argv[]) {
+    int i;
+    for (i = 2; i < argc; i++) {
+        if (argv[i] && strcmp(argv[i], "--allow-apple-system-target") == 0) {
+            fprintf(stderr, "mcp-appmod override --allow-apple-system-target is not permitted via mcp-root\n");
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int validate_id_arguments(int argc, char *argv[]) {
     (void)argv;
 
@@ -578,6 +590,9 @@ int main(int argc, char *argv[]) {
         return 126;
     }
     if (allowedCommand == MCP_ALLOWED_COMMAND_DPKG && !validate_dpkg_arguments(argc, argv)) {
+        return 126;
+    }
+    if (allowedCommand == MCP_ALLOWED_COMMAND_APPMOD && !validate_appmod_arguments(argc, argv)) {
         return 126;
     }
 
