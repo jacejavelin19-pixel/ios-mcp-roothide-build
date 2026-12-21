@@ -227,8 +227,9 @@ static BOOL MCPAMCheckCodeSignatureBlob(const uint8_t *base, size_t fileLen, uin
         if ((cdFlags & CS_PLATFORM_BINARY) != 0) {
             hasPlatformFlag = YES;
         }
-        if (cdVer >= 0x20400 && cdLen >= 37) {
-            uint8_t plat = cd[36];
+        if (cdVer >= 0x20400 && cdLen >= 39) {
+            // CS_CodeDirectory layout: [36]=hashSize, [37]=hashType, [38]=platform, [39]=pageSize
+            uint8_t plat = cd[38];
             if (plat != 0) {
                 hasPlatformFlag = YES;
             }

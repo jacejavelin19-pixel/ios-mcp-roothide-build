@@ -1365,19 +1365,14 @@ static NSDictionary *MCPTryPurchaseViaSKUI(uint64_t adamId,
             id purchases = MCPMsg1(center, newPurchasesSel, @[item]);
             if (purchases) {
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                __block NSError *skErr = nil;
-                void (^compBlock)(BOOL, NSError *) = ^(BOOL finished, NSError *err) {
-                    if (err) skErr = err;
-                    else if (!finished) skErr = [NSError errorWithDomain:@"SKUIErrorDomain" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"SKUI purchase returned finished=NO"}];
+                // StoreKitUI's _performPurchases:...:completionBlock: invokes a zero-arg block;
+                // declaring parameters causes ARC to objc_retain garbage register values (SIGBUS).
+                void (^compBlock)(void) = ^{
                     dispatch_semaphore_signal(sem);
                 };
                 ((void (*)(id, SEL, id, BOOL, id, id))objc_msgSend)(center, performSel, purchases, NO, clientCtx, compBlock);
                 if (MCPWaitForSemaphoreWithRunLoop(sem, timeoutSec)) {
-                    if (!skErr) {
-                        ok = YES;
-                    } else {
-                        errStr = MCPDecodeStoreError(skErr);
-                    }
+                    ok = YES;
                 } else {
                     timedOut = YES;
                     errStr = [NSString stringWithFormat:@"SKUIItemStateCenter timed out after %.1fs", timeoutSec];
@@ -1387,15 +1382,12 @@ static NSDictionary *MCPTryPurchaseViaSKUI(uint64_t adamId,
             }
         } else if ([center respondsToSelector:purchaseItemSel]) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block NSError *skErr = nil;
-            void (^compBlock)(id, NSError *) = ^(__unused id state, NSError *err) {
-                skErr = err;
+            void (^compBlock)(void) = ^{
                 dispatch_semaphore_signal(sem);
             };
             ((void (*)(id, SEL, id, id, id))objc_msgSend)(center, purchaseItemSel, item, clientCtx, compBlock);
             if (MCPWaitForSemaphoreWithRunLoop(sem, timeoutSec)) {
-                if (!skErr) ok = YES;
-                else errStr = MCPDecodeStoreError(skErr);
+                ok = YES;
             } else {
                 timedOut = YES;
                 errStr = [NSString stringWithFormat:@"SKUIItemStateCenter timed out after %.1fs", timeoutSec];
